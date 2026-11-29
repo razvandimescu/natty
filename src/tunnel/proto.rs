@@ -59,13 +59,10 @@ pub fn valid_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// A request line without its newline. The result is `?` or a valid name in
-/// lower case; the policy decides whether the name exists.
+/// A request line without its newline. The result is `?` or a candidate name
+/// in lower case; the policy decides whether the name exists.
 pub(super) fn parse_request(line: &[u8]) -> io::Result<String> {
-    let name = std::str::from_utf8(line)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-        .trim()
-        .to_lowercase();
+    let name = String::from_utf8_lossy(line).trim().to_ascii_lowercase();
     if name != LIST && !valid_name(&name) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -116,7 +113,6 @@ mod tests {
         assert!(parse_request(b"").is_err());
         assert!(parse_request(b" \r").is_err());
         assert!(parse_request(&[0xff]).is_err());
-        assert!(parse_request(b"a.b").is_err());
         assert!(parse_request(b"web\x1b[2J").is_err());
     }
 

@@ -80,7 +80,7 @@ Punch message: `magic (4) | type (1) | signer (32) | body | signature (64)`. The
 The `tunnel` feature serves TCP services by name with the ALPN `natty-tunnel/1`. The dialer opens one bidirectional stream for each TCP connection:
 
 1. The dialer sends a service name or `?`, then `\n`. The line has at most 64 bytes before `\n`. It must arrive within 10 s.
-2. The host answers one status byte. After a line that is too long, not UTF-8, or neither `?` nor a name, it ends the stream with no status.
+2. The host answers one status byte. After a line that is too long or neither `?` nor a name, it ends the stream with no status.
 3. After status 0, both sides copy bytes. The end of one direction is a TCP half-close. The stream ends when both directions end.
 
 - Names: 1 to 63 letters, digits and hyphens. The host trims white space and compares in lower case.
