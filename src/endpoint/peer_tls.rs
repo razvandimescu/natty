@@ -67,7 +67,10 @@ impl PeerTls {
         tls.alpn_protocols = self.alpn.clone();
         let quic = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
-        config.transport_config(transport());
+        config
+            .transport_config(transport())
+            .max_incoming(64)
+            .incoming_buffer_size_total(1 << 20);
         Ok(config)
     }
 

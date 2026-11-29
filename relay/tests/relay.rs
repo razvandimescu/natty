@@ -544,6 +544,21 @@ async fn closed_endpoint_tells_its_peers_before_it_goes() {
     ));
 }
 
+#[tokio::test]
+async fn endpoint_holds_at_most_64_handshakes_it_has_not_accepted() {
+    let h = start(0, 16).await;
+    let listener = endpoint(&h, SecretKey::generate()).await;
+    let _stranger = unfinished_handshakes(&h, listener.public_key(), 72).await;
+
+    let mut pending = Vec::new();
+    while let Ok(Some(incoming)) =
+        tokio::time::timeout(Duration::from_secs(1), listener.accept()).await
+    {
+        pending.push(incoming);
+    }
+    assert_eq!(pending.len(), 64);
+}
+
 async fn echo_upstream() -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -732,7 +747,7 @@ async fn tunnel_closes_the_connections_of_a_key_that_goes() {
     assert!(tunnel::list(&stranger_conn).await.unwrap().is_empty());
 }
 
-async fn initials_nobody_finishes(h: &Harness, count: usize) -> Vec<Vec<u8>> {
+async fn unfinished_handshakes(h: &Harness, dst: PublicKey, count: usize) -> Session {
     let silent = SecretKey::generate();
     let mut sink = connect(h, &silent).await;
     let dialer = Arc::new(bound(h, SecretKey::generate(), tunnel::ALPN).await);
@@ -750,7 +765,12 @@ async fn initials_nobody_finishes(h: &Harness, count: usize) -> Vec<Vec<u8>> {
             initials.entry(dcid).or_insert(data);
         }
     }
-    initials.into_values().collect()
+    let mut stranger = connect(h, &SecretKey::generate()).await;
+    for data in initials.into_values() {
+        send(&mut stranger, Frame::Send { dst, data }).await;
+    }
+    sync(&mut stranger).await;
+    stranger
 }
 
 #[tokio::test]
@@ -765,18 +785,7 @@ async fn tunnel_serves_a_granted_key_while_a_stranger_leaves_handshakes_unfinish
     });
     tokio::spawn(async move { tunnel::serve(&host, rx).await });
 
-    let mut stranger = connect(&h, &SecretKey::generate()).await;
-    for data in initials_nobody_finishes(&h, 64).await {
-        send(
-            &mut stranger,
-            Frame::Send {
-                dst: host_key,
-                data,
-            },
-        )
-        .await;
-    }
-    sync(&mut stranger).await;
+    let _stranger = unfinished_handshakes(&h, host_key, 64).await;
 
     let conn = tunnel::dial(&friend, host_key)
         .await
