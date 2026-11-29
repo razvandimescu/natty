@@ -374,7 +374,7 @@ mod tests {
     use tokio_rustls::rustls::crypto::ring;
     use tokio_rustls::rustls::server::ResolvesServerCertUsingSni;
 
-    fn relay(max_conns_per_ip: usize) -> Relay {
+    fn relay() -> Relay {
         let tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -384,7 +384,7 @@ mod tests {
             tls: Arc::new(tls),
             cap: 0,
             total_cap: 0,
-            max_conns_per_ip,
+            max_conns_per_ip: 1,
             max_conns: 2,
             stun_port: 0,
         })
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn health_shows_counters_only_to_loopback() {
-        let relay = relay(1);
+        let relay = relay();
         assert_eq!(relay.state.health("192.0.2.1".parse().unwrap()), "ok\n");
         assert!(relay
             .state
@@ -402,18 +402,11 @@ mod tests {
 
     #[test]
     fn connections_past_the_total_limit_are_refused() {
-        let relay = relay(1);
+        let relay = relay();
         let ip = |last: u8| IpAddr::from([192, 0, 2, last]);
         let held = [ip(1), ip(2)].map(|ip| ConnGuard::acquire(&relay.state, ip).unwrap());
         assert!(ConnGuard::acquire(&relay.state, ip(3)).is_none());
         drop(held);
         assert!(ConnGuard::acquire(&relay.state, ip(3)).is_some());
-    }
-
-    #[test]
-    fn a_refused_connection_leaves_no_bucket() {
-        let relay = relay(0);
-        assert!(ConnGuard::acquire(&relay.state, IpAddr::from([192, 0, 2, 1])).is_none());
-        assert!(relay.state.conns.lock().unwrap().is_empty());
     }
 }

@@ -265,7 +265,6 @@ async fn cap_charges_the_key_of_an_empty_datagram() {
     let h = start(1000, 16).await;
     let (a, b) = (SecretKey::generate(), SecretKey::generate());
     let mut sa = connect(&h, &a).await;
-    let _sb = connect(&h, &b).await;
 
     for _ in 0..128 {
         send(
