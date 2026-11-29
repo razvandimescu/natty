@@ -153,14 +153,11 @@ impl ConnGuard {
             v4 => v4,
         };
         let mut conns = state.conns.lock().unwrap();
-        if conns.values().sum::<usize>() >= state.max_conns {
+        let count = conns.get(&bucket).copied().unwrap_or(0);
+        if count >= state.max_conns_per_ip || conns.values().sum::<usize>() >= state.max_conns {
             return None;
         }
-        let count = conns.entry(bucket).or_default();
-        if *count >= state.max_conns_per_ip {
-            return None;
-        }
-        *count += 1;
+        *conns.entry(bucket).or_default() += 1;
         Some(Self {
             state: state.clone(),
             bucket,
@@ -324,8 +321,9 @@ impl State {
         bucket: &mut TokenBucket,
     ) {
         let len = data.len() as u64;
+        let cost = std::mem::size_of::<PublicKey>() + data.len();
         // The session's own cap first, so its excess never spends the shared budget.
-        if !bucket.take(data.len()) || !self.total.lock().unwrap().take(data.len()) {
+        if !bucket.take(cost) || !self.total.lock().unwrap().take(cost) {
             bump(&self.stats.dropped_frames, 1);
             return;
         }
