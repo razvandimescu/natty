@@ -650,6 +650,7 @@ async fn tunnel_opens_granted_services_and_refuses_the_rest() {
         ("nowhere", Status::Denied),
         ("gone", Status::Unknown),
         ("my_app", Status::Unknown),
+        ("?", Status::Unknown),
         ("down", Status::Unavailable),
     ] {
         match tunnel::open(&conn, service).await {
