@@ -118,6 +118,9 @@ pub async fn dial(endpoint: &Endpoint, peer: PublicKey) -> Result<Connection, Op
 /// Opens a stream to `service` on the host. After `Ok`, the stream carries
 /// the bytes of the service.
 pub async fn open(conn: &Connection, service: &str) -> Result<(SendStream, RecvStream), OpenError> {
+    if !valid_name(service) {
+        return Err(OpenError::Refused(Status::Unknown));
+    }
     let (mut send, mut recv) = conn.open_bi().await.map_err(lost)?;
     within(REQUEST_TIMEOUT, request(&mut send, &mut recv, service)).await?;
     Ok((send, recv))
