@@ -76,14 +76,14 @@ impl AsyncUdpSocket for VirtualSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let (dst, direct) = self
+        let Some((dst, direct)) = self
             .paths
             .lock()
             .unwrap()
             .route(&transmit.destination, Instant::now())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "unknown peer address")
-            })?;
+        else {
+            return Ok(());
+        };
         if let Some((addr, trusted)) = direct.filter(|_| !is_initial(transmit.contents)) {
             self.udp.send_to(transmit.contents, addr);
             if trusted {
