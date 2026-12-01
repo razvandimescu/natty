@@ -863,3 +863,34 @@ async fn tunnel_closes_a_connection_whose_key_did_not_send_its_initials() {
             if close.error_code == natty::quinn::VarInt::from_u32(1)
     ));
 }
+
+#[tokio::test]
+async fn stranger_connection_resumes_after_256_other_strangers_arrive() {
+    let h = start(0, 1000).await;
+    let host = endpoint(&h, SecretKey::generate()).await;
+    let stranger = endpoint(&h, SecretKey::generate()).await;
+    let (conn, accepted) = connected(&stranger, &host).await;
+    let (mut out, mut back) = conn.open_bi().await.unwrap();
+    out.write_all(b"hello").await.unwrap();
+    let (mut reply, mut inbound) = accepted.accept_bi().await.unwrap();
+    inbound.read_exact(&mut [0u8; 5]).await.unwrap();
+
+    let dst = host.public_key();
+    for _ in 0..256 {
+        let mut other = connect(&h, &SecretKey::generate()).await;
+        let data = vec![0x40; 32];
+        send(&mut other, Frame::Send { dst, data }).await;
+        sync(&mut other).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    reply.write_all(b"reply").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    out.write_all(b"again").await.unwrap();
+
+    let mut answer = [0u8; 5];
+    tokio::time::timeout(Duration::from_secs(5), back.read_exact(&mut answer))
+        .await
+        .expect("the host stopped sending to the stranger")
+        .unwrap();
+    assert_eq!(&answer, b"reply");
+}
