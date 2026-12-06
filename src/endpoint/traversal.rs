@@ -259,13 +259,20 @@ mod tests {
         let offer = Message::Candidates {
             reply: true,
             probe_key: probe_key.public,
-            addrs: vec![from],
+            addrs: vec![],
         };
         t.handle(
             Packet::RelayPunch(offer.seal(&peer)),
             &mut stun,
             &mut actions,
         );
+        let (_, mine) = t.paths.lock().unwrap().owner(&probe_key.public).unwrap();
+        let nonce = [1; 12];
+        actions.push(Action::Open {
+            to: from,
+            nonce,
+            mine,
+        });
         t.perform(&mut actions);
         let opener = next(&wire).await;
 
