@@ -566,6 +566,51 @@ async fn closed_endpoint_tells_its_peers_before_it_goes() {
 }
 
 #[tokio::test]
+async fn a_peer_that_restarts_with_its_key_is_answered_at_once() {
+    let h = start(0, 16).await;
+    let secret = SecretKey::generate();
+    let a = endpoint(&h, SecretKey::from_seed(*secret.seed())).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    b.allow(a.public_key());
+    let (conn, _accepted) = connected(&a, &b).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while a.direct_addr(&b.public_key()).is_none() || b.direct_addr(&a.public_key()).is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no direct path");
+    drop(conn);
+    a.close().await;
+    drop(a);
+
+    let restarted = endpoint(&h, SecretKey::from_seed(*secret.seed())).await;
+    let started = tokio::time::Instant::now();
+    let echo = async {
+        let conn = b.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let request = recv.read_to_end(64).await.unwrap();
+        send.write_all(&request).await.unwrap();
+        send.finish().unwrap();
+        conn
+    };
+    let ask = async {
+        let conn = restarted.connect(b.public_key()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"back").await.unwrap();
+        send.finish().unwrap();
+        recv.read_to_end(64).await.unwrap()
+    };
+    let (_conn, answer) =
+        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(echo, ask) })
+            .await
+            .expect("no answer after the restart");
+    let took = started.elapsed();
+    assert_eq!(answer, b"back");
+    assert!(took < Duration::from_secs(1), "the answer took {took:?}");
+}
+
+#[tokio::test]
 async fn endpoint_holds_at_most_64_handshakes_it_has_not_accepted() {
     let h = start(0, 16).await;
     let listener = endpoint(&h, SecretKey::generate()).await;
