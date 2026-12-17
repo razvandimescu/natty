@@ -63,10 +63,10 @@ async fn accept(endpoint: &Endpoint, policy: &watch::Receiver<Policy>) {
                 conn.close(1u32.into(), b"no key");
                 return;
             };
-            let known = policy.borrow().knows(&peer);
+            let watched = claimed.is_some() || policy.borrow().knows(&peer);
             tokio::select! {
                 () = serve_peer(&conn, peer, policy.clone()) => {}
-                () = until(policy, |p| !p.knows(&peer)), if known => {
+                () = until(policy, |p| !p.knows(&peer)), if watched => {
                     conn.close(3u32.into(), b"removed");
                 }
             }
