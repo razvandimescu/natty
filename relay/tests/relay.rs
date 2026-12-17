@@ -282,6 +282,26 @@ async fn cap_charges_the_key_of_an_empty_datagram() {
 }
 
 #[tokio::test]
+async fn relay_answers_at_most_8_pings_a_second() {
+    let h = start(0, 16).await;
+    let mut s = connect(&h, &SecretKey::generate()).await;
+    for n in 0..100 {
+        send(&mut s, Frame::Ping([n; 8])).await;
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    send(&mut s, Frame::Ping([255; 8])).await;
+    let mut pongs = 0;
+    loop {
+        match next(&mut s).await {
+            Frame::Pong([255, ..]) => break,
+            Frame::Pong(_) => pongs += 1,
+            _ => {}
+        }
+    }
+    assert!(pongs <= 8, "{pongs} of 100 PINGs got a PONG");
+}
+
+#[tokio::test]
 async fn total_cap_is_shared_by_all_sessions() {
     let h = start_capped(0, 1000, 16).await;
     let (a, b) = (SecretKey::generate(), SecretKey::generate());

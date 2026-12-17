@@ -28,6 +28,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const CLOSE_LINGER: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_QUEUE: usize = 256;
+const PONGS_PER_SECOND: u32 = 8;
 
 pub struct Config {
     pub tls: Arc<ServerConfig>,
@@ -270,6 +271,7 @@ async fn run_session(
     bump(&state.stats.sessions_total, 1);
 
     let mut bucket = TokenBucket::new(state.cap);
+    let (mut window, mut pongs) = (Instant::now(), 0);
     let reason = loop {
         tokio::select! {
             _ = &mut kill => break CloseReason::Replaced,
@@ -282,7 +284,13 @@ async fn run_session(
                     state.forward(key, dst, data, &tx, &mut bucket);
                 }
                 Ok(Ok(Frame::Ping(nonce))) => {
-                    let _ = tx.try_send(Frame::Pong(nonce));
+                    if window.elapsed() >= Duration::from_secs(1) {
+                        (window, pongs) = (Instant::now(), 0);
+                    }
+                    if pongs < PONGS_PER_SECOND {
+                        pongs += 1;
+                        let _ = tx.try_send(Frame::Pong(nonce));
+                    }
                 }
                 Ok(Ok(Frame::Pong(_) | Frame::Unknown(_))) => {}
                 Ok(Ok(_)) => break CloseReason::Protocol,
