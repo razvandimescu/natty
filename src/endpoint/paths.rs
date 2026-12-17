@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use log::debug;
@@ -110,17 +110,32 @@ pub(crate) fn elapsed(since: Option<Instant>, now: Instant, gap: Duration) -> bo
 fn sanitize(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     for addr in addrs.into_iter().map(canonical) {
-        if addr.port() != 0
-            && !addr.ip().is_unspecified()
-            && !addr.ip().is_multicast()
-            && !out.contains(&addr)
-        {
+        if addr.port() != 0 && routable(addr.ip()) && !out.contains(&addr) {
             out.push(addr);
         }
     }
     out.sort_by_key(|addr| addr.is_ipv4());
     out.truncate(MAX_CANDIDATES);
     out
+}
+
+/// A probe to any other address reaches a group or this host's link (cloud
+/// metadata at 169.254.169.254), never a peer.
+fn routable(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() || ip.is_broadcast())
+        }
+        IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_unicast_link_local() || ip.is_multicast()),
+    }
+}
+
+/// RFC 1918, shared (RFC 6598) and unique local addresses.
+fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64),
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
 }
 
 impl Direct {
@@ -180,6 +195,20 @@ impl Peer {
                 .into_iter()
                 .map(|to| Action::Probe { to, nonce, mine }),
         );
+    }
+
+    /// During a punch the candidates only grow, to at most MAX_CANDIDATES,
+    /// and each new one gets one opener: a peer that keeps changing its list
+    /// cannot aim the punch at more addresses.
+    fn add_candidates(&mut self, addrs: Vec<SocketAddr>, now: Instant, out: &mut Vec<Action>) {
+        let space = MAX_CANDIDATES.saturating_sub(self.candidates.len());
+        let fresh: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|a| !self.candidates.contains(a))
+            .take(space)
+            .collect();
+        self.candidates.extend(&fresh);
+        self.open(fresh, now, out);
     }
 
     /// Opens `addrs` during a punch and holds probing back until the openers
@@ -386,28 +415,45 @@ impl Paths {
         if taken || !self.allowed.contains(&key) {
             return;
         }
+        let addrs = self.reachable(sanitize(addrs));
         let Some(peer) = self.peers.get_mut(&virtual_addr(&key)) else {
             return;
         };
         peer.theirs = Some(probe_key);
-        let addrs = sanitize(addrs);
-        let fresh = addrs
-            .iter()
-            .filter(|a| !peer.candidates.contains(a))
-            .copied()
-            .collect();
-        peer.candidates = addrs;
-        debug!("candidates from {key}: {:?}", peer.candidates);
         if let Some(punch) = &mut peer.punch {
             punch.awaiting_answer = false;
-        } else if room && elapsed(peer.punched, now, RESPOND_GAP) {
+            peer.add_candidates(addrs, now, out);
+        } else {
+            peer.candidates = addrs;
+        }
+        debug!("candidates from {key}: {:?}", peer.candidates);
+        if peer.punch.is_none() && room && elapsed(peer.punched, now, RESPOND_GAP) {
             peer.start_punch(false, now, out);
             return;
         }
-        peer.open(fresh, now, out);
         if reply && elapsed(peer.offered, now, REPLY_GAP) {
             peer.offer(false, now, out);
         }
+    }
+
+    /// A peer's loopback address is this host, unless the relay runs here
+    /// too. Its private addresses name hosts on our own network, unless the
+    /// peer is behind our public address. A peer can claim ours; the bound on
+    /// what one punch opens limits what that buys.
+    fn reachable(&self, addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let relay_here = self.local.iter().any(|l| l.ip().is_loopback());
+        let beside_us = addrs.iter().any(|a| {
+            let ip = a.ip();
+            !ip.is_loopback() && !private(ip) && self.local.iter().any(|l| l.ip() == ip)
+        });
+        addrs
+            .into_iter()
+            .filter(|a| match a.ip() {
+                ip if ip.is_loopback() => relay_here,
+                ip if private(ip) => beside_us,
+                _ => true,
+            })
+            .collect()
     }
 
     /// A verified PROBE from `from`. The caller answers it with PROBE_ACK.
@@ -1010,6 +1056,94 @@ mod tests {
 
         paths.revoke(&a);
         assert_eq!(paths.owner(&theirs), None);
+    }
+
+    #[test]
+    fn candidates_on_this_host_or_its_link_are_ignored() {
+        let mut paths = Paths::default();
+        let key = PublicKey([18; 32]);
+        let now = Instant::now();
+        allowed(&mut paths, key, now);
+        let public = addr("198.51.100.1:1000");
+        let named = vec![
+            addr("127.0.0.1:53"),
+            addr("[::1]:53"),
+            addr("169.254.169.254:80"),
+            addr("[fe80::1]:9"),
+            addr("255.255.255.255:9"),
+            public,
+        ];
+        let mut out = Vec::new();
+        paths.on_candidates(key, PublicKey(random()), false, named, now, &mut out);
+        assert_eq!(openers(&out), [public]);
+
+        let mut paths = Paths::default();
+        paths.set_local([addr("127.0.0.1:4000")], now, &mut out);
+        allowed(&mut paths, key, now);
+        out.clear();
+        let beside = addr("127.0.0.1:5000");
+        paths.on_candidates(key, PublicKey(random()), false, vec![beside], now, &mut out);
+        assert_eq!(openers(&out), [beside], "the relay runs on this host");
+    }
+
+    #[test]
+    fn private_candidates_count_only_behind_our_public_address() {
+        let mut paths = Paths::default();
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let ours = [addr("192.168.1.5:4000"), addr("203.0.113.50:4000")];
+        paths.set_local(ours, now, &mut out);
+        let (elsewhere, beside) = (PublicKey([19; 32]), PublicKey([20; 32]));
+        let private = [
+            addr("10.0.0.7:1000"),
+            addr("192.168.1.7:2000"),
+            addr("100.64.0.9:3000"),
+            addr("[fd00::7]:4000"),
+        ];
+        for (key, public) in [
+            (elsewhere, addr("198.51.100.1:1000")),
+            (beside, addr("203.0.113.50:2000")),
+        ] {
+            allowed(&mut paths, key, now);
+            out.clear();
+            let named = [&private[..], &[public]].concat();
+            paths.on_candidates(
+                key,
+                PublicKey(random()),
+                false,
+                named.clone(),
+                now,
+                &mut out,
+            );
+            let opened: HashSet<SocketAddr> = openers(&out).into_iter().collect();
+            let expected = if key == beside { named } else { vec![public] };
+            assert_eq!(opened, expected.into_iter().collect());
+        }
+    }
+
+    #[test]
+    fn a_punch_opens_each_address_once_and_at_most_max_candidates() {
+        let mut paths = Paths::default();
+        let key = PublicKey([21; 32]);
+        let now = Instant::now();
+        allowed(&mut paths, key, now);
+        let batch = |n: u8| -> Vec<SocketAddr> {
+            (1..=MAX_CANDIDATES as u16)
+                .map(|port| SocketAddr::from(([198, 51, 100, n], port)))
+                .collect()
+        };
+        let probe_key = PublicKey(random());
+        let mut out = Vec::new();
+        paths.on_candidates(key, probe_key, false, batch(1), now, &mut out);
+        paths.on_candidates(key, probe_key, false, vec![], now, &mut out);
+        for n in 1..=10 {
+            paths.on_candidates(key, probe_key, false, batch(n), now, &mut out);
+        }
+        assert_eq!(openers(&out), batch(1));
+
+        out.clear();
+        paths.tick(now + OPENER_LEAD, &mut out);
+        assert_eq!(probes(&out), batch(1));
     }
 
     #[test]
