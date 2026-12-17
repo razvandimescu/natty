@@ -402,6 +402,31 @@ async fn connected(a: &Endpoint, b: &Endpoint) -> (Connection, Connection) {
 }
 
 #[tokio::test]
+async fn a_connection_holds_at_most_its_window_for_a_peer_that_does_not_read() {
+    let h = start(0, 16).await;
+    let a = endpoint(&h, SecretKey::generate()).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    let (conn, _accepted) = connected(&a, &b).await;
+
+    let chunk = vec![0u8; 64 << 10];
+    let mut streams = Vec::new();
+    let mut written = 0;
+    for _ in 0..8 {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(300), send.write(&chunk)).await
+        {
+            written += n;
+        }
+        streams.push((send, recv));
+    }
+    assert!(
+        written <= 2 << 20,
+        "{written} bytes were sent without a read"
+    );
+}
+
+#[tokio::test]
 async fn endpoints_exchange_a_quic_stream_through_the_relay() {
     let h = start(0, 16).await;
     let a = endpoint(&h, SecretKey::generate()).await;

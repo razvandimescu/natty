@@ -31,6 +31,8 @@ const PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 const QUIC_KEEPALIVE: Duration = Duration::from_secs(15);
+const STREAM_WINDOW: u32 = 512 << 10;
+const CONNECTION_WINDOW: u32 = 2 << 20;
 
 /// Peers authenticate with RFC 7250 raw public keys: the Ed25519 key is the
 /// whole identity, so there is no certificate to build or chain to check.
@@ -108,6 +110,9 @@ fn transport() -> Arc<quinn::TransportConfig> {
     transport.keep_alive_interval(Some(QUIC_KEEPALIVE));
     transport.max_concurrent_bidi_streams(32u32.into());
     transport.max_concurrent_uni_streams(0u32.into());
+    transport.stream_receive_window(STREAM_WINDOW.into());
+    transport.receive_window(CONNECTION_WINDOW.into());
+    transport.send_window(CONNECTION_WINDOW.into());
     Arc::new(transport)
 }
 
