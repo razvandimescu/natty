@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "natty"
-version = "0.0.4"
+version = "0.1.0"
 dependencies = [
  "log",
  "quinn",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "natty-relay"
-version = "0.0.4"
+version = "0.1.0"
 dependencies = [
  "natty",
  "rcgen",
