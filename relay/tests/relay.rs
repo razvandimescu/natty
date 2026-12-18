@@ -394,6 +394,39 @@ async fn bound(h: &Harness, secret: SecretKey, alpn: &[u8]) -> Endpoint {
     endpoint
 }
 
+async fn punched(a: &Endpoint, b: &Endpoint) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while a.direct_addr(&b.public_key()).is_none() || b.direct_addr(&a.public_key()).is_none() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("no direct path");
+}
+
+async fn echoed(dialer: &Endpoint, host: &Endpoint, request: &[u8]) -> (Connection, Vec<u8>) {
+    let accept = async {
+        let conn = host.accept().await.unwrap().await.unwrap();
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let request = recv.read_to_end(1024).await.unwrap();
+        send.write_all(&request).await.unwrap();
+        send.finish().unwrap();
+        conn
+    };
+    let dial = async {
+        let conn = dialer.connect(host.public_key()).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(request).await.unwrap();
+        send.finish().unwrap();
+        recv.read_to_end(1024).await.unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(accept, dial)
+    })
+    .await
+    .expect("QUIC exchange timed out")
+}
+
 async fn connected(a: &Endpoint, b: &Endpoint) -> (Connection, Connection) {
     let (dialed, accepted) = tokio::join!(a.connect(b.public_key()), async {
         b.accept().await.unwrap().await
@@ -407,28 +440,8 @@ async fn endpoints_exchange_a_quic_stream_through_the_relay() {
     let a = endpoint(&h, SecretKey::generate()).await;
     let b = endpoint(&h, SecretKey::generate()).await;
 
-    let accept = async {
-        let conn = b.accept().await.unwrap().await.unwrap();
-        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let request = recv.read_to_end(1024).await.unwrap();
-        send.write_all(&request).await.unwrap();
-        send.finish().unwrap();
-        conn
-    };
-    let dial = async {
-        let conn = a.connect(b.public_key()).await.unwrap();
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        send.write_all(b"over the relay").await.unwrap();
-        send.finish().unwrap();
-        recv.read_to_end(1024).await.unwrap()
-    };
-    let (accepted, echoed) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(accept, dial)
-    })
-    .await
-    .expect("QUIC exchange timed out");
-
-    assert_eq!(echoed, b"over the relay");
+    let (accepted, answer) = echoed(&a, &b, b"over the relay").await;
+    assert_eq!(answer, b"over the relay");
     assert_eq!(natty::peer_key(&accepted), Some(a.public_key()));
     assert!(!get(&h, "/health").await.contains("\nforwarded_frames 0\n"));
 }
@@ -468,13 +481,7 @@ async fn endpoints_punch_a_direct_path_that_carries_the_data() {
     b.allow(a.public_key());
     let (conn, accepted) = connected(&a, &b).await;
 
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while a.direct_addr(&b.public_key()).is_none() || b.direct_addr(&a.public_key()).is_none() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no direct path");
+    punched(&a, &b).await;
 
     let before = forwarded_bytes(&h).await;
     let payload = vec![7u8; 1 << 20];
@@ -573,38 +580,14 @@ async fn a_peer_that_restarts_with_its_key_is_answered_at_once() {
     let b = endpoint(&h, SecretKey::generate()).await;
     b.allow(a.public_key());
     let (conn, _accepted) = connected(&a, &b).await;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while a.direct_addr(&b.public_key()).is_none() || b.direct_addr(&a.public_key()).is_none() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("no direct path");
+    punched(&a, &b).await;
     drop(conn);
     a.close().await;
     drop(a);
 
     let restarted = endpoint(&h, SecretKey::from_seed(*secret.seed())).await;
     let started = tokio::time::Instant::now();
-    let echo = async {
-        let conn = b.accept().await.unwrap().await.unwrap();
-        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-        let request = recv.read_to_end(64).await.unwrap();
-        send.write_all(&request).await.unwrap();
-        send.finish().unwrap();
-        conn
-    };
-    let ask = async {
-        let conn = restarted.connect(b.public_key()).await.unwrap();
-        let (mut send, mut recv) = conn.open_bi().await.unwrap();
-        send.write_all(b"back").await.unwrap();
-        send.finish().unwrap();
-        recv.read_to_end(64).await.unwrap()
-    };
-    let (_conn, answer) =
-        tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(echo, ask) })
-            .await
-            .expect("no answer after the restart");
+    let (_conn, answer) = echoed(&restarted, &b, b"back").await;
     let took = started.elapsed();
     assert_eq!(answer, b"back");
     assert!(took < Duration::from_secs(1), "the answer took {took:?}");
