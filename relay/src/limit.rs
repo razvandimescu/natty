@@ -24,14 +24,17 @@ impl TokenBucket {
     }
 
     pub fn take(&mut self, bytes: usize) -> bool {
+        self.take_at(bytes, Instant::now())
+    }
+
+    fn take_at(&mut self, bytes: usize, now: Instant) -> bool {
         if self.rate == 0.0 {
             return true;
         }
-        let now = Instant::now();
         let refill = now.duration_since(self.last).as_secs_f64() * self.rate;
         self.tokens = (self.tokens + refill).min(self.burst);
         self.last = now;
-        if self.tokens < bytes as f64 {
+        if self.tokens < MAX_PAYLOAD as f64 {
             return false;
         }
         self.tokens -= bytes as f64;
@@ -41,6 +44,8 @@ impl TokenBucket {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     #[test]
@@ -48,6 +53,21 @@ mod tests {
         let mut bucket = TokenBucket::new(1000);
         assert!(bucket.take(MAX_PAYLOAD));
         assert!(!bucket.take(MAX_PAYLOAD));
+    }
+
+    #[test]
+    fn small_frames_do_not_keep_out_a_handshake_frame() {
+        let mut bucket = TokenBucket::new(1000);
+        let start = bucket.last;
+        bucket.take_at(MAX_PAYLOAD, start);
+        let passed = (1..=10_000u64).find(|&ms| {
+            let now = start + Duration::from_millis(ms);
+            if ms % 7 == 0 {
+                bucket.take_at(10, now);
+            }
+            ms % 10 == 0 && bucket.take_at(1232, now)
+        });
+        assert!(passed.is_some(), "no handshake frame passed in 10 s");
     }
 
     #[test]
