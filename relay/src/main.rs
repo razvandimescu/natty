@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use natty_relay::{Config, Relay};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio_rustls::rustls::{version, ServerConfig};
@@ -72,7 +71,7 @@ fn tls_config(args: &Args) -> io::Result<ServerConfig> {
         .map_err(|e| io::Error::other(format!("{}: {e}", args.cert.display())))?;
     let key = PrivateKeyDer::from_pem_file(&args.key)
         .map_err(|e| io::Error::other(format!("{}: {e}", args.key.display())))?;
-    ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    ServerConfig::builder_with_provider(natty::crypto_provider())
         .with_protocol_versions(&[&version::TLS13])
         .and_then(|b| b.with_no_client_auth().with_single_cert(certs, key))
         .map_err(io::Error::other)

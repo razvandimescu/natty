@@ -379,11 +379,10 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio_rustls::rustls::crypto::ring;
     use tokio_rustls::rustls::server::ResolvesServerCertUsingSni;
 
     fn relay() -> Relay {
-        let tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let tls = ServerConfig::builder_with_provider(natty::crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()
