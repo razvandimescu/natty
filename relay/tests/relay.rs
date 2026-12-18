@@ -8,7 +8,7 @@ use natty::tunnel::{self, OpenError, Policy, Status};
 use natty::wire::{self, CloseReason, Frame};
 use natty::{Endpoint, PublicKey, SecretKey};
 use natty_relay::{Config, Relay};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio_rustls::client::TlsStream;
@@ -76,7 +76,7 @@ async fn connect(h: &Harness, key: &SecretKey) -> Session {
         .1
 }
 
-async fn next(s: &mut Session) -> Frame {
+async fn next(s: &mut (impl AsyncRead + Unpin)) -> Frame {
     tokio::time::timeout(Duration::from_secs(5), wire::read_frame(s))
         .await
         .expect("timed out waiting for a frame")
@@ -643,6 +643,17 @@ fn grants(peer: PublicKey, services: &[&str]) -> HashMap<PublicKey, BTreeSet<Str
     HashMap::from([(peer, services.iter().map(|s| s.to_string()).collect())])
 }
 
+fn known(peer: PublicKey) -> Policy {
+    Policy {
+        grants: grants(peer, &[]),
+        ..Policy::default()
+    }
+}
+
+fn is_initial(data: &[u8]) -> bool {
+    data.first().is_some_and(|b| b & 0xB0 == 0x80)
+}
+
 /// A host that serves the policy made for the dialer's key, and the dialer
 /// connected to it.
 async fn tunnel_pair(
@@ -791,10 +802,6 @@ async fn tunnel_streams_past_the_limit_wait_to_open() {
 #[tokio::test]
 async fn tunnel_closes_the_connections_of_a_key_that_goes() {
     let h = start(0, 16).await;
-    let known = |dialer| Policy {
-        grants: grants(dialer, &[]),
-        ..Policy::default()
-    };
     let (tx, _dialer, conn) = tunnel_pair(&h, known).await;
     let stranger = bound(&h, SecretKey::generate(), tunnel::ALPN).await;
     let host_key = natty::peer_key(&conn).unwrap();
@@ -828,7 +835,7 @@ async fn unfinished_handshakes(h: &Harness, dst: PublicKey, count: usize) -> Ses
         let Frame::Recv { data, .. } = next(&mut sink).await else {
             continue;
         };
-        if data.first().is_some_and(|b| b & 0xB0 == 0x80) {
+        if is_initial(&data) {
             let dcid = data[6..6 + usize::from(data[5])].to_vec();
             initials.entry(dcid).or_insert(data);
         }
@@ -847,10 +854,7 @@ async fn tunnel_serves_a_granted_key_while_a_stranger_leaves_handshakes_unfinish
     let host = bound(&h, SecretKey::generate(), tunnel::ALPN).await;
     let host_key = host.public_key();
     let friend = bound(&h, SecretKey::generate(), tunnel::ALPN).await;
-    let (_policy, rx) = watch::channel(Policy {
-        grants: grants(friend.public_key(), &[]),
-        ..Policy::default()
-    });
+    let (_policy, rx) = watch::channel(known(friend.public_key()));
     tokio::spawn(async move { tunnel::serve(&host, rx).await });
 
     let _stranger = unfinished_handshakes(&h, host_key, 64).await;
@@ -888,10 +892,7 @@ async fn tunnel_closes_a_connection_whose_key_did_not_send_its_initials() {
     let host_key = host_secret.public();
     let host = bound(&h, SecretKey::from_seed(*host_secret.seed()), tunnel::ALPN).await;
     let friend = bound(&other, SecretKey::generate(), tunnel::ALPN).await;
-    let (_policy, rx) = watch::channel(Policy {
-        grants: grants(friend.public_key(), &[]),
-        ..Policy::default()
-    });
+    let (_policy, rx) = watch::channel(known(friend.public_key()));
     tokio::spawn(async move { tunnel::serve(&host, rx).await });
 
     let stand_in = connect(&other, &host_secret).await;
@@ -906,6 +907,58 @@ async fn tunnel_closes_a_connection_whose_key_did_not_send_its_initials() {
         closed,
         natty::quinn::ConnectionError::ApplicationClosed(close)
             if close.error_code == natty::quinn::VarInt::from_u32(1)
+    ));
+}
+
+#[tokio::test]
+async fn tunnel_closes_a_connection_whose_grant_went_during_its_handshake() {
+    let (h, other) = (start(0, 16).await, start(0, 16).await);
+    let (host_secret, friend_secret) = (SecretKey::generate(), SecretKey::generate());
+    let (host_key, friend_key) = (host_secret.public(), friend_secret.public());
+    let host = bound(&h, SecretKey::from_seed(*host_secret.seed()), tunnel::ALPN).await;
+    let friend = bound(
+        &other,
+        SecretKey::from_seed(*friend_secret.seed()),
+        tunnel::ALPN,
+    )
+    .await;
+    let (policy, rx) = watch::channel(known(friend_key));
+    tokio::spawn(async move { tunnel::serve(&host, rx).await });
+
+    let (from_friend, mut to_friend) = tokio::io::split(connect(&other, &host_secret).await);
+    let (mut from_host, to_host) = tokio::io::split(connect(&h, &friend_secret).await);
+    tokio::spawn(resend(from_friend, to_host, host_key));
+    let held = async {
+        let mut held = Vec::new();
+        loop {
+            let Frame::Recv { data, .. } = next(&mut from_host).await else {
+                continue;
+            };
+            let initial = is_initial(&data);
+            held.push(data);
+            if initial {
+                break;
+            }
+        }
+        policy.send_replace(Policy::default());
+        for data in held {
+            let frame = Frame::Send {
+                dst: friend_key,
+                data,
+            };
+            wire::write_frame(&mut to_friend, &frame).await.unwrap();
+        }
+        tokio::spawn(resend(from_host, to_friend, friend_key));
+    };
+    let (conn, ()) = tokio::join!(tunnel::dial(&friend, host_key), held);
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), conn.unwrap().closed())
+        .await
+        .expect("the host kept a connection whose grant went during its handshake");
+    assert!(matches!(
+        closed,
+        natty::quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code == natty::quinn::VarInt::from_u32(3)
     ));
 }
 
