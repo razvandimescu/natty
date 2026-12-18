@@ -139,6 +139,7 @@ The reasons for the security rules in [design.md](design.md).
 - The dialer sends no SNI. The server name would be the dialed key. Anyone who sees the first QUIC packet can read it.
 - QUIC Initials go only through the relay. An attacker that spoofs a proven address cannot start a handshake and get the key of the listener from its certificate. The rule covers the two directions. The first byte does not show which side sent an Initial.
 - QUIC, punch messages and STUN share one socket. The NAT mapping that a probe opens is the mapping that QUIC uses.
+- CANDIDATES name their recipient. A peer can get CANDIDATES from `A` and send them on to `B`. `B` drops them, so the peer cannot use the probe key of `A` at `B` to take the direct path of `A`.
 - Probe keys sign PROBE and PROBE_ACK. These messages go over UDP, where anyone on the path can read them. The endpoint keys stay off the wire.
 - A PROBE with an unknown probe key gets no answer. A key that is not allowed never hears from the sockets of the endpoint.
 - PROBE and PROBE_ACK have the same size. An answer to a replayed probe does not amplify it.

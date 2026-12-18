@@ -124,20 +124,21 @@ impl Traversal {
                     _ => {}
                 }
             }
-            Packet::RelayPunch(data) => {
-                if let Some((
+            Packet::RelayPunch(data) => match Message::open(&data) {
+                Some((
                     key,
                     Message::Candidates {
+                        to,
                         reply,
                         probe_key,
                         addrs,
                     },
-                )) = Message::open(&data)
-                {
+                )) if to == self.secret.public() => {
                     let mut paths = self.paths.lock().unwrap();
                     paths.on_candidates(key, probe_key, reply, addrs, now, actions);
                 }
-            }
+                _ => {}
+            },
         }
     }
 
@@ -151,6 +152,7 @@ impl Traversal {
             match action {
                 Action::Offer { to, reply, mine } => {
                     let message = Message::Candidates {
+                        to,
                         reply,
                         probe_key: mine.public,
                         addrs: local.clone(),
@@ -233,6 +235,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn candidates_sent_to_another_key_are_dropped() {
+        let (alice, bob, mallory) = (
+            SecretKey::generate(),
+            SecretKey::generate(),
+            SecretKey::generate(),
+        );
+        let (alice_key, mallory_key) = (alice.public(), mallory.public());
+        let traversal = |secret| {
+            let (relay, relayed) = mpsc::channel(8);
+            let t = Traversal {
+                secret,
+                relay_host: String::new(),
+                udp: Arc::new(Udp::bind().unwrap()),
+                relay,
+                paths: Arc::default(),
+            };
+            (t, relayed)
+        };
+        let ((alice, mut sent), (bob, _)) = (traversal(alice), traversal(bob));
+        alice.paths.lock().unwrap().allow(mallory_key);
+        alice
+            .paths
+            .lock()
+            .unwrap()
+            .touch(mallory_key, Instant::now());
+        bob.paths.lock().unwrap().allow(alice_key);
+        bob.paths.lock().unwrap().touch(alice_key, Instant::now());
+        let (mut stun, mut actions) = (Stun::default(), Vec::new());
+
+        let offer = Message::Candidates {
+            to: alice_key,
+            reply: true,
+            probe_key: ProbeKey::random().public,
+            addrs: vec![],
+        };
+        alice.handle(
+            Packet::RelayPunch(offer.seal(&mallory)),
+            &mut stun,
+            &mut actions,
+        );
+        alice.perform(&mut actions);
+        let Ok(Frame::Send { dst, data }) = sent.try_recv() else {
+            panic!("Alice sent no CANDIDATES to Mallory");
+        };
+        let Some((_, Message::Candidates { probe_key, .. })) = Message::open(&data) else {
+            panic!("Alice sent no CANDIDATES to Mallory");
+        };
+        assert_eq!(dst, mallory_key);
+
+        bob.handle(Packet::RelayPunch(data), &mut stun, &mut actions);
+        assert!(
+            bob.paths.lock().unwrap().owner(&probe_key).is_none(),
+            "Bob took the probe key that Alice made for Mallory"
+        );
+    }
+
+    #[tokio::test]
     async fn punch_datagrams_name_neither_key() {
         let (ours, peer) = (SecretKey::generate(), SecretKey::generate());
         let (us, them) = (ours.public(), peer.public());
@@ -257,6 +316,7 @@ mod tests {
         let (mut stun, mut actions) = (Stun::default(), Vec::new());
         let probe_key = ProbeKey::random();
         let offer = Message::Candidates {
+            to: us,
             reply: true,
             probe_key: probe_key.public,
             addrs: vec![],

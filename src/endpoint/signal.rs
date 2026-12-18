@@ -8,7 +8,7 @@ use crate::{PublicKey, SecretKey};
 /// Starts below 0x40, where no ungreased QUIC packet and no STUN response do.
 const MAGIC: [u8; 4] = *b"*nty";
 pub(crate) const MAX_CANDIDATES: usize = 8;
-const CONTEXT: &[u8] = b"natty punch v2\0";
+const CONTEXT: &[u8] = b"natty punch v3\0";
 const CANDIDATES: u8 = 1;
 const PROBE: u8 = 2;
 const PROBE_ACK: u8 = 3;
@@ -48,6 +48,7 @@ impl fmt::Debug for ProbeKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Message {
     Candidates {
+        to: PublicKey,
         reply: bool,
         probe_key: PublicKey,
         addrs: Vec<SocketAddr>,
@@ -74,11 +75,13 @@ impl Message {
         buf.extend_from_slice(&secret.public().0);
         buf[4] = match self {
             Message::Candidates {
+                to,
                 reply,
                 probe_key,
                 addrs,
             } => {
                 buf.push(u8::from(*reply));
+                buf.extend_from_slice(&to.0);
                 buf.extend_from_slice(&probe_key.0);
                 for addr in addrs {
                     put_addr(&mut buf, *addr);
@@ -116,6 +119,7 @@ impl Message {
         Some(match ty {
             CANDIDATES => {
                 let (&reply, rest) = body.split_first()?;
+                let (to, rest) = rest.split_first_chunk()?;
                 let (probe_key, mut rest) = rest.split_first_chunk()?;
                 let mut addrs = Vec::new();
                 while !rest.is_empty() && addrs.len() < MAX_CANDIDATES {
@@ -124,6 +128,7 @@ impl Message {
                     rest = tail;
                 }
                 Message::Candidates {
+                    to: PublicKey(*to),
                     reply: reply == 1,
                     probe_key: PublicKey(*probe_key),
                     addrs,
@@ -160,6 +165,7 @@ mod tests {
         let secret = SecretKey::generate();
         for message in [
             Message::Candidates {
+                to: SecretKey::generate().public(),
                 reply: true,
                 probe_key: ProbeKey::random().public,
                 addrs: vec![

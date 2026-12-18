@@ -62,17 +62,17 @@ QUIC, punch messages and STUN share one UDP socket per address family. The first
 
 An endpoint accepts QUIC over UDP only from proven addresses. QUIC Initials go only through the relay, in the two directions.
 
-Punch message: `magic (4) | type (1) | signer (32) | body | signature (64)`. The signature is `Ed25519-Sign(signer, "natty punch v2\0" || every preceding byte)`.
+Punch message: `magic (4) | type (1) | signer (32) | body | signature (64)`. The signature is `Ed25519-Sign(signer, "natty punch v3\0" || every preceding byte)`.
 
 | type | name | path | body |
 |---|---|---|---|
-| 1 | CANDIDATES | relay | reply wanted (u8), probe key (32), addresses |
+| 1 | CANDIDATES | relay | reply wanted (u8), recipient (32), probe key (32), addresses |
 | 2 | PROBE | UDP | nonce (12) |
 | 3 | PROBE_ACK | UDP | nonce (12) |
 
 - CANDIDATES: signed by the endpoint key, at most 8 addresses, IPv6 first, no duplicates. Reply wanted asks for one CANDIDATES without it.
 - The probe key is a new Ed25519 key for each punch. It signs PROBE and PROBE_ACK. The endpoint key never goes over UDP.
-- The receiver drops CANDIDATES from a key that is not allowed or with the probe key of another key. It drops a PROBE with an unknown probe key.
+- The receiver drops CANDIDATES for another recipient, from a key that is not allowed or with the probe key of another key. It drops a PROBE with an unknown probe key.
 - The receiver ignores unspecified, link-local, multicast and broadcast addresses. It ignores a loopback address unless its own candidates hold one, as with a relay on the same host.
 - The receiver ignores private addresses (RFC 1918, RFC 6598, unique local) unless the sender also names a public address of the receiver. Then the two are behind the same NAT.
 - During a punch, CANDIDATES only add addresses, to at most 8. Each new address gets one opener.
