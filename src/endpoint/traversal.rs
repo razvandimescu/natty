@@ -130,17 +130,20 @@ impl Traversal {
                 if !allowed {
                     return;
                 }
-                if let Some((
-                    key,
-                    Message::Candidates {
-                        reply,
-                        probe_key,
-                        addrs,
-                    },
-                )) = Message::open(&data)
-                {
-                    let mut paths = self.paths.lock().unwrap();
-                    paths.on_candidates(key, probe_key, reply, addrs, now, actions);
+                match Message::open(&data) {
+                    Some((
+                        key,
+                        Message::Candidates {
+                            to,
+                            reply,
+                            probe_key,
+                            addrs,
+                        },
+                    )) if to == self.secret.public() => {
+                        let mut paths = self.paths.lock().unwrap();
+                        paths.on_candidates(key, probe_key, reply, addrs, now, actions);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -156,6 +159,7 @@ impl Traversal {
             match action {
                 Action::Offer { to, reply, mine } => {
                     let message = Message::Candidates {
+                        to,
                         reply,
                         probe_key: mine.public,
                         addrs: local.clone(),
@@ -223,6 +227,7 @@ mod tests {
 
     use super::signal::ProbeKey;
     use super::*;
+    use crate::PublicKey;
 
     fn names(packet: &[u8], key: &crate::PublicKey) -> bool {
         packet.windows(key.0.len()).any(|w| w == key.0)
@@ -237,17 +242,51 @@ mod tests {
         buf[..n].to_vec()
     }
 
-    #[tokio::test]
-    async fn a_relayed_punch_from_a_stranger_costs_less_than_a_signature_check() {
-        let (relay, _relayed) = mpsc::channel(8);
+    fn traversal(secret: SecretKey, friends: &[PublicKey]) -> (Traversal, mpsc::Receiver<Frame>) {
+        let mut paths = Paths::default();
+        for friend in friends {
+            paths.allow(*friend);
+            paths.touch(*friend, Instant::now());
+        }
+        let (relay, relayed) = mpsc::channel(8);
         let t = Traversal {
-            secret: SecretKey::generate(),
+            secret,
             relay_host: String::new(),
             udp: Arc::new(Udp::bind().unwrap()),
             relay,
-            paths: Arc::default(),
+            paths: Arc::new(Mutex::new(paths)),
         };
+        (t, relayed)
+    }
+
+    #[tokio::test]
+    async fn candidates_sent_to_another_key_are_dropped() {
+        let (alice, mallory) = (SecretKey::generate(), SecretKey::generate());
+        let (bob, _relayed) = traversal(SecretKey::generate(), &[alice.public()]);
+        let probe_key = ProbeKey::random().public;
+        let for_mallory = Message::Candidates {
+            to: mallory.public(),
+            reply: true,
+            probe_key,
+            addrs: vec![],
+        }
+        .seal(&alice);
+        bob.handle(
+            Packet::RelayPunch(for_mallory),
+            &mut Stun::default(),
+            &mut Vec::new(),
+        );
+        assert!(
+            bob.paths.lock().unwrap().owner(&probe_key).is_none(),
+            "Bob took the probe key that Alice made for Mallory"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_relayed_punch_from_a_stranger_costs_less_than_a_signature_check() {
+        let (t, _relayed) = traversal(SecretKey::generate(), &[]);
         let offer = Message::Candidates {
+            to: t.secret.public(),
             reply: true,
             probe_key: ProbeKey::random().public,
             addrs: vec![],
@@ -278,25 +317,14 @@ mod tests {
         let (us, them) = (ours.public(), peer.public());
         let wire = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let from = wire.local_addr().unwrap();
-        let (relay, _relayed) = mpsc::channel(8);
-        let t = Traversal {
-            secret: ours,
-            relay_host: String::new(),
-            udp: Arc::new(Udp::bind().unwrap()),
-            relay,
-            paths: Arc::default(),
-        };
+        let (t, _relayed) = traversal(ours, &[them]);
         for socket in t.udp.sockets() {
             socket.writable().await.unwrap();
-        }
-        {
-            let mut paths = t.paths.lock().unwrap();
-            paths.allow(them);
-            paths.touch(them, Instant::now());
         }
         let (mut stun, mut actions) = (Stun::default(), Vec::new());
         let probe_key = ProbeKey::random();
         let offer = Message::Candidates {
+            to: us,
             reply: true,
             probe_key: probe_key.public,
             addrs: vec![],
