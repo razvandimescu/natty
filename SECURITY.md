@@ -8,7 +8,7 @@ To report a vulnerability, use the [private advisory form](https://github.com/ra
 
 natty connects parties that do not trust each other. A host gives services to the keys in its grants. Any other key that knows the address of the host can try to connect.
 
-This section describes the `main` branch. Version 0.0.4 does not have all of these protections. In 0.0.4, a key that one peer allows can make the other peer send its packets to the address of that key ([#51](https://github.com/razvandimescu/natty/pull/51)). The packets stay encrypted.
+This section describes version 0.1.0. The 0.0.x versions do not have all of these protections. Do not use them.
 
 ### What natty protects
 
@@ -36,4 +36,4 @@ This section describes the `main` branch. Version 0.0.4 does not have all of the
 
 ### The code that natty relies on
 
-natty uses rustls with aws-lc-rs for TLS 1.3, quinn for QUIC and ring for the signatures of its own messages. The relay protocol, the hole punching and the tunnel are natty's own code. That code is new. Each 0.0.x release can change it. CI fuzzes the parsers of frames, STUN messages, signals, keys and tunnel requests.
+natty uses rustls with aws-lc-rs for TLS 1.3, quinn for QUIC and ring for the signatures of its own messages. The relay protocol, the hole punching and the tunnel are natty's own code. That code is new. Each 0.x.0 release can change it. CI fuzzes the parsers of frames, STUN messages, signals, keys and tunnel requests.

@@ -61,7 +61,7 @@ relay carrying only the handshake.
       (`messense/rust-musl-cross:arm-musleabihf`) already runs there.
 - [ ] Binary size budget: library adds under 1 MiB to a stripped LTO binary.
 - [ ] A pending connect fails at once on PEER_GONE, not after 30 s.
-- [ ] 0.1.0 on crates.io. Until then, each 0.0.x release can change the API.
+- [x] 0.1.0 on crates.io. Each 0.x.0 release can change the API.
 
 Gate: numa can build its friend-to-friend feature against 0.1.0 behind a
 feature flag without touching natty internals.
