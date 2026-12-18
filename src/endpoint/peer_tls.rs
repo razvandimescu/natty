@@ -257,8 +257,9 @@ impl ClientCertVerifier for PeerVerifier {
 
 #[cfg(test)]
 mod tests {
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
     use tokio_rustls::rustls::quic::{ClientConnection, ServerConnection, Version};
-    use tokio_rustls::rustls::NamedGroup;
+    use tokio_rustls::rustls::PeerIncompatible;
 
     use super::*;
 
@@ -296,12 +297,16 @@ mod tests {
     }
 
     #[test]
-    fn peers_use_a_hybrid_key_exchange() {
+    fn a_peer_without_the_hybrid_key_exchange_is_refused() {
         let host = SecretKey::generate();
-        let dialer = PeerTls::new(&SecretKey::generate(), &[b"test"]).unwrap();
         let listener = PeerTls::new(&host, &[b"test"]).unwrap();
+        let mut old = PeerTls::new(&SecretKey::generate(), &[b"test"]).unwrap();
+        old.provider = Arc::new(CryptoProvider {
+            kx_groups: vec![kx_group::X25519],
+            ..(*old.provider).clone()
+        });
         let mut client = ClientConnection::new(
-            Arc::new(dialer.client_tls(host.public()).unwrap()),
+            Arc::new(old.client_tls(host.public()).unwrap()),
             Version::V1,
             ServerName::try_from("peer").unwrap(),
             Vec::new(),
@@ -311,9 +316,10 @@ mod tests {
         let mut server = ServerConnection::new(server_tls, Version::V1, Vec::new()).unwrap();
         let mut hello = Vec::new();
         client.write_hs(&mut hello);
-        server.read_hs(&hello).unwrap();
-        let group = server.negotiated_key_exchange_group().unwrap();
-        assert_eq!(group.name(), NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            server.read_hs(&hello),
+            Err(PeerIncompatible::NoKxGroupsInCommon.into())
+        );
     }
 
     #[test]

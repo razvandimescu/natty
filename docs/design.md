@@ -6,7 +6,7 @@ The reasons for the security rules are in [research.md](research.md#wire-decisio
 
 - Key: an Ed25519 public key, 32 bytes, z-base-32 in text. Peer address: `<key>@<relay-host>`.
 - Peers use QUIC with TLS 1.3 and RFC 7250 raw public keys (ed25519). The dialer sends no SNI. It accepts only the dialed key. The listener accepts any key.
-- Peer QUIC and the TLS session to the relay offer the key exchanges X25519MLKEM768, then X25519. The first is a post-quantum hybrid. Signatures are Ed25519, which is not post-quantum.
+- Peer QUIC and the TLS session to the relay use only the key exchange X25519MLKEM768, a post-quantum hybrid. A peer, a client or a relay of version 0.0.4 or older does not have it and cannot connect. Signatures are Ed25519, which is not post-quantum.
 - Each side lets its peer open 32 bidirectional streams at once and no unidirectional streams. A further stream waits until another one ends.
 - Each side lets its peer send 512 KiB on a stream and 2 MiB on a connection before it reads them. Each side also keeps at most 2 MiB of sent data that its peer did not acknowledge.
 - An endpoint holds at most 64 handshakes that the application has not accepted, with 1 MiB of their packets in total. It drops the Initials of further handshakes.

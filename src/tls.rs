@@ -5,7 +5,7 @@ use tokio_rustls::rustls::crypto::CryptoProvider;
 
 pub fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
-        kx_groups: vec![kx_group::X25519MLKEM768, kx_group::X25519],
+        kx_groups: vec![kx_group::X25519MLKEM768],
         ..aws_lc_rs::default_provider()
     })
 }

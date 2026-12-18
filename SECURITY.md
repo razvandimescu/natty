@@ -15,7 +15,7 @@ This section describes the `main` branch. Version 0.0.4 does not have all of the
 - A key is the identity of a peer. A peer proves its key in the TLS 1.3 handshake (RFC 7250). A client proves its key to the relay with a signature over its TLS session.
 - A dialer accepts only the key that it dialed. A relay cannot put another peer in its place.
 - QUIC encrypts the traffic between two peers from end to end. The relay cannot read or change it.
-- The key exchange is X25519MLKEM768, a post-quantum hybrid. Recorded traffic stays secret while one of its two parts, X25519 or ML-KEM-768, is secure. With a peer of version 0.0.4 or older, the key exchange is X25519 only.
+- The key exchange is X25519MLKEM768, a post-quantum hybrid. Recorded traffic stays secret while one of its two parts, X25519 or ML-KEM-768, is secure. natty refuses all other key exchanges.
 - Only allowed keys learn the addresses of an endpoint and get a direct path.
 - The tunnel host gives a service only to a key with a grant for it. A key without a grant cannot learn which services exist.
 - Keys that are not in the grants share 8 connections to the host. A handshake that does not end within 10 s stops. [design.md](docs/design.md) gives all the limits.

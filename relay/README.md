@@ -52,6 +52,8 @@ Copy `cert.pem` to the peers. The natty examples read it from `NATTY_CA`.
 
 Run `curl https://relay.example.net/health`. For a self-signed certificate, add `--cacert cert.pem`. The answer is `ok`.
 
+The relay accepts only the key exchange X25519MLKEM768. A curl with OpenSSL 3.5 or later has it. The curl that macOS includes does not have it and stops with a handshake failure.
+
 The relay shows its aggregate counters only to connections from a loopback address. To see them, run this command on the relay host:
 
 ```sh
