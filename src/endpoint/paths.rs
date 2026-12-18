@@ -281,6 +281,15 @@ impl Paths {
         addr
     }
 
+    pub(crate) fn quic_relayed(&mut self, key: PublicKey, data: &[u8], now: Instant) -> SocketAddr {
+        let addr = self.touch(key, now);
+        let direct = self.peers.get_mut(&addr).and_then(|p| p.direct.as_mut());
+        if let Some(direct) = direct.filter(|_| is_initial(data)) {
+            direct.heard = now.checked_sub(TRUST).unwrap_or(direct.heard);
+        }
+        addr
+    }
+
     /// QUIC from a real address; `None` for an Initial or an unproven address.
     pub(crate) fn quic_from(
         &mut self,

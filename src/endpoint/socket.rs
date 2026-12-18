@@ -128,7 +128,7 @@ impl AsyncUdpSocket for VirtualSocket {
                 Kind::Quic => {
                     let len = data.len().min(bufs[count].len());
                     bufs[count][..len].copy_from_slice(&data[..len]);
-                    let addr = self.paths.lock().unwrap().touch(src, now);
+                    let addr = self.paths.lock().unwrap().quic_relayed(src, &data, now);
                     meta[count] = recv_meta(addr, len);
                     count += 1;
                 }
