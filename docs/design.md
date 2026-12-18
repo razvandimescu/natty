@@ -63,6 +63,8 @@ QUIC, punch messages and STUN share one UDP socket per address family. The first
 
 An endpoint accepts QUIC over UDP only from proven addresses. QUIC Initials go only through the relay, in the two directions.
 
+A QUIC Initial from `K` through the relay can come from a new address of `K`. So it ends the trust in the direct path to `K`. Until `K` answers on that path, datagrams to `K` go through the relay too.
+
 Punch message: `magic (4) | type (1) | signer (32) | body | signature (64)`. The signature is `Ed25519-Sign(signer, "natty punch v3\0" || every preceding byte)`.
 
 | type | name | path | body |
