@@ -125,6 +125,11 @@ impl Traversal {
                 }
             }
             Packet::RelayPunch(data) => {
+                let allowed = signal::signer(&data)
+                    .is_some_and(|signer| self.paths.lock().unwrap().allows(&signer));
+                if !allowed {
+                    return;
+                }
                 if let Some((
                     key,
                     Message::Candidates {
@@ -230,6 +235,41 @@ mod tests {
             .expect("a datagram")
             .unwrap();
         buf[..n].to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_relayed_punch_from_a_stranger_costs_less_than_a_signature_check() {
+        let (relay, _relayed) = mpsc::channel(8);
+        let t = Traversal {
+            secret: SecretKey::generate(),
+            relay_host: String::new(),
+            udp: Arc::new(Udp::bind().unwrap()),
+            relay,
+            paths: Arc::default(),
+        };
+        let offer = Message::Candidates {
+            reply: true,
+            probe_key: ProbeKey::random().public,
+            addrs: vec![],
+        }
+        .seal(&SecretKey::generate());
+        let (mut stun, mut actions) = (Stun::default(), Vec::new());
+        let punches = 2000;
+        let start = Instant::now();
+        for _ in 0..punches {
+            t.handle(Packet::RelayPunch(offer.clone()), &mut stun, &mut actions);
+        }
+        let handled = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..punches / 10 {
+            Message::open(&offer).unwrap();
+        }
+        let checked = start.elapsed();
+        assert!(
+            handled < checked,
+            "{punches} punches took {handled:?}, {} signature checks {checked:?}",
+            punches / 10
+        );
     }
 
     #[tokio::test]

@@ -342,6 +342,10 @@ impl Paths {
             .map(|p| (p.key, p.mine))
     }
 
+    pub(crate) fn allows(&self, key: &PublicKey) -> bool {
+        self.allowed.contains(key)
+    }
+
     pub(crate) fn allow(&mut self, key: PublicKey) {
         self.allowed.insert(key);
     }
