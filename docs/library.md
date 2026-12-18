@@ -9,7 +9,7 @@ natty = "0.0.4"
 
 This code is a sketch. [examples/pipe.rs](../examples/pipe.rs) is a complete program.
 
-The endpoint needs `relay_tls`: an `Arc<natty::quinn::rustls::ClientConfig>` that trusts the certificate of the relay. [src/bin/natty/env.rs](../src/bin/natty/env.rs) makes this value with the `webpki-roots` crate. That crate is not a dependency of the library.
+The endpoint needs `relay_tls`: an `Arc<natty::quinn::rustls::ClientConfig>` that trusts the certificate of the relay. [src/bin/natty/env.rs](../src/bin/natty/env.rs) makes this value with the `webpki-roots` crate. That crate is not a dependency of the library. Build the config with `natty::crypto_provider()`. The relay refuses a client that does not have the key exchange X25519MLKEM768.
 
 Both peers bind an endpoint on the same relay:
 

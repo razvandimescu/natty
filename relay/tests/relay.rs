@@ -12,9 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio_rustls::client::TlsStream;
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
-use tokio_rustls::rustls::{version, ClientConfig, RootCertStore, ServerConfig};
+use tokio_rustls::rustls::{version, ClientConfig, NamedGroup, RootCertStore, ServerConfig};
 use tokio_rustls::TlsConnector;
 
 struct Harness {
@@ -31,7 +30,7 @@ async fn start_capped(cap: u32, total_cap: u32, max_conns_per_ip: usize) -> Harn
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
     let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
-    let provider = Arc::new(ring::default_provider());
+    let provider = natty::crypto_provider();
     let server = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&version::TLS13])
         .unwrap()
@@ -162,6 +161,14 @@ async fn forwards_between_connected_keys() {
     assert!(body.contains("\nsessions 2\n"), "{body}");
     assert!(body.contains("\nforwarded_frames 2\n"), "{body}");
     assert!(body.contains("\nforwarded_bytes 9\n"), "{body}");
+}
+
+#[tokio::test]
+async fn relay_session_uses_hybrid_key_exchange() {
+    let h = start(0, 16).await;
+    let s = connect(&h, &SecretKey::generate()).await;
+    let group = s.get_ref().1.negotiated_key_exchange_group().unwrap();
+    assert_eq!(group.name(), NamedGroup::X25519MLKEM768);
 }
 
 #[tokio::test]

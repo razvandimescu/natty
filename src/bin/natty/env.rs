@@ -4,7 +4,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use natty::SecretKey;
-use tokio_rustls::rustls::crypto::ring;
 use tokio_rustls::rustls::pki_types::pem::PemObject;
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::rustls::{version, ClientConfig, RootCertStore};
@@ -21,7 +20,7 @@ pub fn relay_tls() -> io::Result<Arc<ClientConfig>> {
                 .map_err(io::Error::other)?;
         }
     }
-    let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let config = ClientConfig::builder_with_provider(natty::crypto_provider())
         .with_protocol_versions(&[&version::TLS13])
         .map_err(io::Error::other)?
         .with_root_certificates(roots)

@@ -5,6 +5,7 @@ mod client;
 mod endpoint;
 mod key;
 pub mod stun;
+mod tls;
 #[cfg(feature = "tunnel")]
 pub mod tunnel;
 pub mod wire;
@@ -17,4 +18,5 @@ pub use endpoint::{peer_key, Endpoint};
 pub use key::{InvalidKey, PublicKey, SecretKey};
 #[cfg(feature = "quic")]
 pub use quinn;
+pub use tls::crypto_provider;
 pub use wire::Welcome;

@@ -8,7 +8,7 @@ use tokio_rustls::rustls::client::danger::{
 };
 use tokio_rustls::rustls::client::AlwaysResolvesClientRawPublicKeys;
 use tokio_rustls::rustls::crypto::{
-    ring, verify_tls13_signature_with_raw_key, CryptoProvider, WebPkiSupportedAlgorithms,
+    verify_tls13_signature_with_raw_key, CryptoProvider, WebPkiSupportedAlgorithms,
 };
 use tokio_rustls::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, ServerName, SubjectPublicKeyInfoDer, UnixTime,
@@ -44,7 +44,7 @@ pub(crate) struct PeerTls {
 
 impl PeerTls {
     pub(crate) fn new(secret: &SecretKey, alpn: &[&[u8]]) -> io::Result<Self> {
-        let provider = Arc::new(ring::default_provider());
+        let provider = crate::crypto_provider();
         let pkcs8 = [&PKCS8_PREFIX[..], secret.seed()].concat();
         let signer = provider
             .key_provider
@@ -59,6 +59,16 @@ impl PeerTls {
     }
 
     pub(crate) fn server_config(&self) -> io::Result<quinn::ServerConfig> {
+        let quic = QuicServerConfig::try_from(self.server_tls()?).map_err(io::Error::other)?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
+        config
+            .transport_config(transport())
+            .max_incoming(64)
+            .incoming_buffer_size_total(1 << 20);
+        Ok(config)
+    }
+
+    fn server_tls(&self) -> io::Result<ServerConfig> {
         let mut tls = ServerConfig::builder_with_provider(self.provider.clone())
             .with_protocol_versions(&[&version::TLS13])
             .map_err(io::Error::other)?
@@ -67,13 +77,7 @@ impl PeerTls {
                 self.key.clone(),
             )));
         tls.alpn_protocols = self.alpn.clone();
-        let quic = QuicServerConfig::try_from(tls).map_err(io::Error::other)?;
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
-        config
-            .transport_config(transport())
-            .max_incoming(64)
-            .incoming_buffer_size_total(1 << 20);
-        Ok(config)
+        Ok(tls)
     }
 
     pub(crate) fn client_config(&self, peer: PublicKey) -> io::Result<quinn::ClientConfig> {
@@ -253,7 +257,9 @@ impl ClientCertVerifier for PeerVerifier {
 
 #[cfg(test)]
 mod tests {
-    use tokio_rustls::rustls::quic::{ClientConnection, Version};
+    use tokio_rustls::rustls::crypto::aws_lc_rs::kx_group;
+    use tokio_rustls::rustls::quic::{ClientConnection, ServerConnection, Version};
+    use tokio_rustls::rustls::PeerIncompatible;
 
     use super::*;
 
@@ -288,6 +294,32 @@ mod tests {
         let mut hello = Vec::new();
         client.write_hs(&mut hello);
         assert!(!hello.windows(dialed.len()).any(|w| w == dialed.as_bytes()));
+    }
+
+    #[test]
+    fn a_peer_without_the_hybrid_key_exchange_is_refused() {
+        let host = SecretKey::generate();
+        let listener = PeerTls::new(&host, &[b"test"]).unwrap();
+        let mut old = PeerTls::new(&SecretKey::generate(), &[b"test"]).unwrap();
+        old.provider = Arc::new(CryptoProvider {
+            kx_groups: vec![kx_group::X25519],
+            ..(*old.provider).clone()
+        });
+        let mut client = ClientConnection::new(
+            Arc::new(old.client_tls(host.public()).unwrap()),
+            Version::V1,
+            ServerName::try_from("peer").unwrap(),
+            Vec::new(),
+        )
+        .unwrap();
+        let server_tls = Arc::new(listener.server_tls().unwrap());
+        let mut server = ServerConnection::new(server_tls, Version::V1, Vec::new()).unwrap();
+        let mut hello = Vec::new();
+        client.write_hs(&mut hello);
+        assert_eq!(
+            server.read_hs(&hello),
+            Err(PeerIncompatible::NoKxGroupsInCommon.into())
+        );
     }
 
     #[test]
