@@ -10,6 +10,8 @@ There are 3 entities required so that this works:
 - [The `natty` CLI](#share-a-tcp-service) shares a TCP service with the keys that you list.
 - [The relay server](#run-a-relay) helps the peers open a direct UDP path through their NATs (hole punching). If the punch does not succeed, the relay forwards the encrypted packets.
 
+Each connection uses a post-quantum key exchange (X25519MLKEM768). There is no fallback to a classical one.
+
 ## Share a TCP service
 
 Install the CLI on both machines using Homebrew, cargo or one of the [released binaries](https://github.com/razvandimescu/natty/releases) for Linux, macOS and Windows:
@@ -59,7 +61,7 @@ To install the relay, run `cargo install natty-relay`. The image `ghcr.io/razvan
 
 ## How it works
 
-Peers authenticate with raw Ed25519 public keys in TLS 1.3 (RFC 7250). The dialer accepts only the key that it dialed. The listener accepts any key. The application decides what that key can do.
+Peers authenticate with raw Ed25519 public keys in TLS 1.3 (RFC 7250). These keys are not post-quantum. The dialer accepts only the key that it dialed. The listener accepts any key. The application decides what that key can do.
 
 The design follows Tailscale's DERP with its own framing. natty is not compatible with DERP. [docs/design.md](docs/design.md) specifies the wire format. [docs/research.md](docs/research.md) gives the design decisions with sources.
 
