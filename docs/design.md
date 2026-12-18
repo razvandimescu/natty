@@ -44,7 +44,7 @@ Session rules:
 - Peer keys come from the QUIC handshake and from signed punch messages, never from `src` in RECV.
 - One session per key. A new session for a key closes the old one with CLOSE 4.
 - Epoch: the start time of the relay in Unix nanoseconds. A new epoch after a reconnect means that all peers are gone.
-- An idle client sends PING every 15 s. The relay closes a session that is silent for 60 s with CLOSE 3. Each side answers PING with PONG.
+- An idle client sends PING every 15 s. The relay closes a session that is silent for 60 s with CLOSE 3. Each side answers PING with PONG. The relay answers at most 8 PINGs a second on a session and ignores the others.
 - The relay closes a session when one write to it takes longer than 10 s. A client gives up on a write after 45 s.
 - Cap: the bytes per second that a session can send in SEND frames, the 32-byte key included. The relay drops the excess.
 
