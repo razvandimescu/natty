@@ -76,8 +76,10 @@ The design follows Tailscale's DERP with its own framing. natty is not compatibl
 - Openers are IPv4 only.
 - Two peers on one LAN use their private addresses only when both know their public address through STUN.
 - There is no declared minimum Rust version.
-- natty has no security review yet. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
+## Security
+
+[SECURITY.md](SECURITY.md) gives the threat model and tells you how to report a vulnerability.
 
 ## License
 
