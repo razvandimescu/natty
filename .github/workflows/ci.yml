@@ -24,3 +24,15 @@ jobs:
       - run: cargo install cargo-audit --locked
       - run: make lint
       - run: make test
+
+  armv6:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - run: cross test --release --locked -p natty-relay --target arm-unknown-linux-musleabihf relay_session_uses_hybrid_key_exchange
+        env:
+          CROSS_CONTAINER_OPTS: -e QEMU_CPU=arm1176
