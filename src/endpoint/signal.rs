@@ -69,7 +69,7 @@ pub(crate) fn signer(packet: &[u8]) -> Option<PublicKey> {
 
 impl Message {
     pub(crate) fn seal(&self, secret: &SecretKey) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(HEADER + 192 + SIGNATURE);
+        let mut buf = Vec::with_capacity(HEADER + 224 + SIGNATURE);
         buf.extend_from_slice(&MAGIC);
         buf.push(0);
         buf.extend_from_slice(&secret.public().0);
