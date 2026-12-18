@@ -61,7 +61,7 @@ To install the relay, run `cargo install natty-relay`. The image `ghcr.io/razvan
 
 ## How it works
 
-Peers authenticate with raw Ed25519 public keys in TLS 1.3 (RFC 7250). These keys are not post-quantum. The dialer accepts only the key that it dialed. The listener accepts any key. The application decides what that key can do.
+Peers authenticate with raw Ed25519 public keys in TLS 1.3 (RFC 7250). These keys are not post-quantum. An attacker with a large quantum computer could impersonate a peer. That does not decrypt recorded traffic. The dialer accepts only the key that it dialed. The listener accepts any key. The application decides what that key can do.
 
 The design follows Tailscale's DERP with its own framing. natty is not compatible with DERP. [docs/design.md](docs/design.md) specifies the wire format. [docs/research.md](docs/research.md) gives the design decisions with sources.
 
