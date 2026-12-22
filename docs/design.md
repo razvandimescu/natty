@@ -98,7 +98,7 @@ The `tunnel` feature serves TCP services by name with the ALPN `natty-tunnel/1`.
 - The dialer key comes from the QUIC handshake. The dialer never sends an address.
 - The host checks the grant before the service. Without a grant, every name gets DENIED. A listing holds only granted services that exist.
 - When a grant goes, or its service gets another upstream or none, its open streams end. When a key loses its entry in the grants, its connections close. The host allows only the keys with a grant.
-- A side that stops copying before both directions end resets the stream with code 1 and resets its TCP connection. An error, an idle pipe or a removed grant stops a side. The other side then resets its TCP connection too. Thus no program sees a cut transfer as a normal end.
+- A side that stops copying before both directions end resets the stream with code 1 and resets its TCP connection. An error, an idle pipe, a removed grant or a peer that stops reading stops a side. The other side then resets its TCP connection too. Thus no program sees a cut transfer as a normal end.
 - The host counts a connection against a key before the handshake. That key is the sender of the first Initial, as the relay gives it. Each key with an entry in the grants has 4 connections. All other keys share 8. The host has 64 connections in total. Past a limit, the host refuses the handshake. A handshake that does not end within 10 s stops.
 - Close codes: 1 for a peer with no key or with a key that did not send the first Initial, 3 for a key that lost its entry in the grants. The host does not send code 2.
 

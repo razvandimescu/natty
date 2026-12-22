@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::time::Duration;
 
@@ -12,20 +13,18 @@ const CUT: VarInt = VarInt::from_u32(1);
 /// Copies both directions at once until each side finishes or one fails; a
 /// half-close on one side propagates without ending the other. `IDLE` with
 /// no byte moving either way, or one write stuck that long, ends the pipe.
-pub async fn pipe(send: SendStream, recv: RecvStream, tcp: TcpStream) -> io::Result<()> {
-    let mut ends = Ends {
+pub fn pipe(
+    send: SendStream,
+    recv: RecvStream,
+    tcp: TcpStream,
+) -> impl Future<Output = io::Result<()>> {
+    Ends {
         send,
         recv,
         tcp,
         done: false,
-    };
-    let piped = splice(
-        tokio::io::join(&mut ends.recv, &mut ends.send),
-        &mut ends.tcp,
-    )
-    .await;
-    ends.done = piped.is_ok();
-    piped
+    }
+    .run()
 }
 
 struct Ends {
@@ -33,6 +32,18 @@ struct Ends {
     recv: RecvStream,
     tcp: TcpStream,
     done: bool,
+}
+
+impl Ends {
+    async fn run(mut self) -> io::Result<()> {
+        let stopped = self.send.stopped();
+        let piped = tokio::select! {
+            piped = splice(tokio::io::join(&mut self.recv, &mut self.send), &mut self.tcp) => piped,
+            Ok(Some(_)) = stopped => Err(io::ErrorKind::ConnectionReset.into()),
+        };
+        self.done = piped.is_ok();
+        piped
+    }
 }
 
 impl Drop for Ends {
