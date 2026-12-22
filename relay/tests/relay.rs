@@ -309,19 +309,44 @@ async fn relay_answers_at_most_8_pings_a_second() {
 }
 
 #[tokio::test]
-async fn total_cap_is_shared_by_all_sessions() {
+async fn a_session_that_spends_the_total_cap_leaves_the_others_their_reserved_rate() {
     let h = start_capped(0, 1000, 16).await;
     let (a, b) = (SecretKey::generate(), SecretKey::generate());
     let mut sa = connect(&h, &a).await;
     let mut sb = connect(&h, &b).await;
 
     for (from, to) in [(&mut sa, b.public()), (&mut sb, a.public())] {
-        let data = vec![0; wire::MAX_DATAGRAM];
-        send(from, Frame::Send { dst: to, data }).await;
+        for _ in 0..2 {
+            let data = vec![0; wire::MAX_DATAGRAM];
+            send(from, Frame::Send { dst: to, data }).await;
+        }
         sync(from).await;
     }
     let body = get(&h, "/health").await;
-    assert!(body.contains("\nforwarded_frames 1\n"), "{body}");
+    assert!(body.contains("\nforwarded_frames 3\n"), "{body}");
+    assert!(body.contains("\ndropped_frames 1\n"), "{body}");
+}
+
+#[tokio::test]
+async fn reconnecting_does_not_refill_a_reserved_share() {
+    let h = start_capped(0, 1000, 16).await;
+    let (a, b) = (SecretKey::generate(), SecretKey::generate());
+    let mut sa = connect(&h, &a).await;
+    let _sb = connect(&h, &b).await;
+    let full = || Frame::Send {
+        dst: b.public(),
+        data: vec![0; wire::MAX_DATAGRAM],
+    };
+    send(&mut sa, full()).await;
+    send(&mut sa, full()).await;
+    send(&mut sa, Frame::Close(CloseReason::Normal)).await;
+    while !matches!(next(&mut sa).await, Frame::Close(_)) {}
+
+    let mut sa = connect(&h, &a).await;
+    send(&mut sa, full()).await;
+    sync(&mut sa).await;
+    let body = get(&h, "/health").await;
+    assert!(body.contains("\nforwarded_frames 2\n"), "{body}");
     assert!(body.contains("\ndropped_frames 1\n"), "{body}");
 }
 

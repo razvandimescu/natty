@@ -51,7 +51,9 @@ pub struct Relay {
 struct State {
     acceptor: TlsAcceptor,
     cap: u32,
-    total: Mutex<TokenBucket>,
+    reserved: f64,
+    reservations: Mutex<Vec<TokenBucket>>,
+    shared: Mutex<TokenBucket>,
     max_conns_per_ip: usize,
     max_conns: usize,
     stun_port: u16,
@@ -83,16 +85,24 @@ fn bump(counter: &AtomicU64, n: u64) {
     counter.fetch_add(n, Ordering::Relaxed);
 }
 
+fn reserved_and_shared(total_cap: u32, max_conns: usize) -> (f64, f64) {
+    let half = f64::from(total_cap) / 2.0;
+    (half / max_conns.max(1) as f64, half)
+}
+
 impl Relay {
     pub fn new(config: Config) -> Self {
         let epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
+        let (reserved, shared) = reserved_and_shared(config.total_cap, config.max_conns);
         Self {
             state: Arc::new(State {
                 acceptor: TlsAcceptor::from(config.tls),
                 cap: config.cap,
-                total: Mutex::new(TokenBucket::new(config.total_cap)),
+                reserved,
+                reservations: Mutex::default(),
+                shared: Mutex::new(TokenBucket::new(shared)),
                 max_conns_per_ip: config.max_conns_per_ip,
                 max_conns: config.max_conns,
                 stun_port: config.stun_port,
@@ -271,6 +281,8 @@ async fn run_session(
     bump(&state.stats.sessions_total, 1);
 
     let mut bucket = TokenBucket::new(state.cap);
+    let spare = state.reservations.lock().unwrap().pop();
+    let mut reserved = spare.unwrap_or_else(|| TokenBucket::new(state.reserved));
     let (mut window, mut pongs) = (Instant::now(), 0);
     let reason = loop {
         tokio::select! {
@@ -281,7 +293,7 @@ async fn run_session(
                 Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => break CloseReason::Protocol,
                 Ok(Err(_)) | Ok(Ok(Frame::Close(_))) => break CloseReason::Normal,
                 Ok(Ok(Frame::Send { dst, data })) => {
-                    state.forward(key, dst, data, &tx, &mut bucket);
+                    state.forward(key, dst, data, &tx, &mut bucket, &mut reserved);
                 }
                 Ok(Ok(Frame::Ping(nonce))) => {
                     if window.elapsed() >= Duration::from_secs(1) {
@@ -297,6 +309,7 @@ async fn run_session(
             },
         }
     };
+    state.reservations.lock().unwrap().push(reserved);
 
     {
         let mut peers = state.peers.lock().unwrap();
@@ -327,11 +340,12 @@ impl State {
         data: Vec<u8>,
         own: &mpsc::Sender<Frame>,
         bucket: &mut TokenBucket,
+        reserved: &mut TokenBucket,
     ) {
         let len = data.len() as u64;
         let cost = std::mem::size_of::<PublicKey>() + data.len();
         // The session's own cap first, so its excess never spends the shared budget.
-        if !bucket.take(cost) || !self.total.lock().unwrap().take(cost) {
+        if !bucket.take(cost) || !(reserved.take(cost) || self.shared.lock().unwrap().take(cost)) {
             bump(&self.stats.dropped_frames, 1);
             return;
         }
@@ -380,6 +394,12 @@ impl State {
 mod tests {
     use super::*;
     use tokio_rustls::rustls::server::ResolvesServerCertUsingSni;
+
+    #[test]
+    fn reserved_shares_and_the_shared_half_add_up_to_the_total_cap() {
+        let (reserved, shared) = reserved_and_shared(1000, 1000);
+        assert_eq!(reserved * 1000.0 + shared, 1000.0);
+    }
 
     fn relay() -> Relay {
         let tls = ServerConfig::builder_with_provider(natty::crypto_provider())

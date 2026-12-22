@@ -68,7 +68,7 @@ curl --resolve relay.example.net:443:127.0.0.1 https://relay.example.net/health
 | `--listen` | `[::]:443` | The TCP address for relay sessions. |
 | `--stun` | `[::]:3478` | The UDP address of the STUN responder. |
 | `--cap` | `1048576` (1 MiB/s) | The forwarded bytes per second for each session. 0 removes the cap. |
-| `--total-cap` | `0` | The forwarded bytes per second for all sessions together. 0 removes the cap. |
+| `--total-cap` | `0` | The forwarded bytes per second for all sessions together. 0 removes the cap. Half of the cap is divided equally among `--max-conns` sessions, so busy sessions cannot use all of it. |
 | `--per-ip` | `16` | The connection limit for each IPv4 address or IPv6 /64. |
 | `--max-conns` | `1000` | The connection limit for all addresses together. |
 
