@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
 
+use crate::wire::invalid;
+
 pub const ALPN: &[u8] = b"natty-tunnel/1";
 pub(super) const LIST: &str = "?";
 pub(super) const MAX_REQUEST_LEN: usize = 64;
@@ -64,10 +66,7 @@ pub fn valid_name(name: &str) -> bool {
 pub(super) fn parse_request(line: &[u8]) -> io::Result<String> {
     let name = String::from_utf8_lossy(line).trim().to_ascii_lowercase();
     if name != LIST && !valid_name(&name) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "not a service name",
-        ));
+        return Err(invalid("not a service name"));
     }
     Ok(name)
 }

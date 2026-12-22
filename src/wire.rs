@@ -305,7 +305,7 @@ fn take<const N: usize>(p: &[u8], at: usize) -> io::Result<[u8; N]> {
         .ok_or_else(|| invalid("frame payload too short"))
 }
 
-fn invalid(msg: &'static str) -> io::Error {
+pub(crate) fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 

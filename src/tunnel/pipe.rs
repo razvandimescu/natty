@@ -100,9 +100,7 @@ async fn forward(bytes: &[u8], to: &mut (impl AsyncWrite + Unpin)) -> io::Result
             to.write_all(bytes).await
         }
     };
-    tokio::time::timeout(IDLE, write)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    tokio::time::timeout(IDLE, write).await??;
     Ok(!bytes.is_empty())
 }
 
