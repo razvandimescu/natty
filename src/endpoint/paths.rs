@@ -77,6 +77,7 @@ struct Peer {
     seen: Instant,
     candidates: Vec<SocketAddr>,
     proven: Vec<SocketAddr>,
+    contested: Option<SocketAddr>,
     direct: Option<Direct>,
     nonce_key: hmac::Key,
     mine: ProbeKey,
@@ -194,7 +195,11 @@ impl Peer {
     /// Offered candidates, then addresses learned from probes, which outlive
     /// the offer they did not appear in.
     fn targets(&self) -> Vec<SocketAddr> {
-        let learned = self.proven.iter().filter(|a| !self.candidates.contains(a));
+        let learned = self
+            .proven
+            .iter()
+            .chain(&self.contested)
+            .filter(|a| !self.candidates.contains(a));
         self.candidates.iter().chain(learned).copied().collect()
     }
 
@@ -238,7 +243,9 @@ impl Peer {
     }
 
     fn knows(&self, addr: &SocketAddr) -> bool {
-        self.candidates.contains(addr) || self.proven.contains(addr)
+        self.candidates.contains(addr)
+            || self.proven.contains(addr)
+            || self.contested == Some(*addr)
     }
 
     fn active(&self, now: Instant) -> bool {
@@ -281,6 +288,7 @@ impl Paths {
             seen: now,
             candidates: Vec::new(),
             proven: Vec::new(),
+            contested: None,
             direct: None,
             nonce_key: nonce_key(),
             mine: ProbeKey::random(),
@@ -380,6 +388,7 @@ impl Paths {
                 self.proven.remove(&from);
             }
             peer.candidates.clear();
+            peer.contested = None;
             peer.direct = None;
             peer.punch = None;
             peer.punched = None;
@@ -512,7 +521,7 @@ impl Paths {
         if self.proven.get(&from).is_none_or(|owner| *owner == addr) {
             self.prove(addr, from);
         } else if let Some(peer) = self.peers.get_mut(&addr) {
-            peer.add_candidates(vec![from], now, out);
+            peer.contested = Some(from);
         }
         let Some(peer) = self.peers.get_mut(&addr) else {
             return;
@@ -574,6 +583,7 @@ impl Paths {
             }
             peer.proven.push(from);
         }
+        peer.contested = peer.contested.filter(|c| *c != from);
         if let Some(owner) = self.proven.insert(from, addr).filter(|o| *o != addr) {
             if let Some(previous) = self.peers.get_mut(&owner) {
                 previous.proven.retain(|a| *a != from);
@@ -957,11 +967,21 @@ mod tests {
         paths.on_ack(key, v4, nonce, now);
         assert_eq!(paths.direct(&key), Some(v4));
 
+        let other = PublicKey([15; 32]);
+        let mut out = Vec::new();
+        allowed(&mut paths, other, now);
+        paths.on_probe(other, v4, now, &mut out);
+        paths.revoke(&other);
+        allowed(&mut paths, other, now);
+        out.clear();
+        paths.on_candidates(other, PublicKey(random()), false, Vec::new(), now, &mut out);
+        assert!(openers(&out).is_empty(), "{out:?}");
+
         paths.revoke(&key);
         let virt = paths.touch(key, now);
         assert_eq!(paths.route(&virt, now), Some((key, None)));
         assert_eq!(paths.quic_from(v4, SHORT, now), None);
-        let mut out = Vec::new();
+        out.clear();
         paths.tick(now + TICK, &mut out);
         paths.on_probe(key, v4, now + TICK, &mut out);
         assert!(out.is_empty(), "{out:?}");
@@ -1061,11 +1081,28 @@ mod tests {
         paths.on_probe(a, shared, now, &mut out);
         paths.on_ack(a, shared, paths.peers[&virtual_addr(&a)].nonce(shared), now);
         allowed(&mut paths, b, now);
-        out.clear();
+        let full = (1..=MAX_CANDIDATES as u16).map(|port| SocketAddr::new(shared.ip(), port));
+        paths.on_candidates(b, PublicKey(random()), false, full.collect(), now, &mut out);
         paths.on_probe(b, shared, now, &mut out);
         assert_eq!(paths.quic_from(shared, SHORT, now), Some(virtual_addr(&a)));
-        paths.on_ack(b, shared, nonce_for(&out, shared), now);
+        let peer = &paths.peers[&virtual_addr(&b)];
+        let (nonce, mine) = (peer.nonce(shared), peer.mine);
+        out.clear();
+        paths.tick(now + TICK, &mut out);
+        let probe = Action::Probe {
+            to: shared,
+            nonce,
+            mine,
+        };
+        assert!(out.contains(&probe), "{out:?}");
+        paths.on_ack(b, shared, nonce, now);
         assert_eq!(paths.direct(&a), None, "a lost the address of its path");
+        let targets = paths.peers[&virtual_addr(&b)].targets();
+        assert_eq!(
+            targets.iter().filter(|t| **t == shared).count(),
+            1,
+            "{targets:?}"
+        );
         for port in 1..=MAX_CANDIDATES as u16 {
             let from = SocketAddr::new(addr("203.0.113.1:1").ip(), port);
             paths.on_probe(a, from, now, &mut out);
