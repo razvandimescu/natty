@@ -371,6 +371,12 @@ impl Paths {
             .map(|p| (p.key, p.mine))
     }
 
+    fn allowed_peer(&mut self, key: &PublicKey) -> Option<&mut Peer> {
+        self.peers
+            .get_mut(&virtual_addr(key))
+            .filter(|_| self.allowed.contains(key))
+    }
+
     pub(crate) fn allows(&self, key: &PublicKey) -> bool {
         self.allowed.contains(key)
     }
@@ -383,15 +389,10 @@ impl Paths {
     /// goes through the relay from the next datagram on.
     pub(crate) fn revoke(&mut self, key: &PublicKey) {
         self.allowed.remove(key);
-        if let Some(peer) = self.peers.get_mut(&virtual_addr(key)) {
-            for from in peer.proven.drain(..) {
-                self.proven.remove(&from);
-            }
-            peer.candidates.clear();
-            peer.contested = None;
-            peer.direct = None;
-            peer.punch = None;
-            peer.punched = None;
+        let addr = virtual_addr(key);
+        if let Some(seen) = self.peers.get(&addr).map(|p| p.seen) {
+            self.forget(&addr);
+            self.touch(*key, seen);
         }
     }
 
@@ -446,11 +447,11 @@ impl Paths {
         let room = self.has_room();
         // Probes find their key by probe key, so another key may not take one.
         let taken = self.owner(&probe_key).is_some_and(|(k, _)| k != key);
-        if taken || !self.allowed.contains(&key) {
+        if taken {
             return;
         }
         let addrs = self.reachable(sanitize(addrs));
-        let Some(peer) = self.peers.get_mut(&virtual_addr(&key)) else {
+        let Some(peer) = self.allowed_peer(&key) else {
             return;
         };
         peer.theirs = Some(probe_key);
@@ -500,10 +501,7 @@ impl Paths {
     ) {
         let addr = virtual_addr(&key);
         let room = self.has_room();
-        if !self.allowed.contains(&key) {
-            return;
-        }
-        let Some(peer) = self.peers.get_mut(&addr) else {
+        let Some(peer) = self.allowed_peer(&key) else {
             return;
         };
         debug!(
@@ -535,10 +533,7 @@ impl Paths {
     /// A verified PROBE_ACK from `from`.
     pub(crate) fn on_ack(&mut self, key: PublicKey, from: SocketAddr, nonce: Nonce, now: Instant) {
         let addr = virtual_addr(&key);
-        if !self.allowed.contains(&key) {
-            return;
-        }
-        let Some(peer) = self.peers.get_mut(&addr) else {
+        let Some(peer) = self.allowed_peer(&key) else {
             return;
         };
         if nonce != peer.nonce(from) || !peer.knows(&from) {
@@ -596,9 +591,8 @@ impl Paths {
     }
 
     pub(crate) fn tick(&mut self, now: Instant, out: &mut Vec<Action>) {
-        let (proven, allowed) = (&mut self.proven, &self.allowed);
-        let mut initiating = Vec::new();
-        self.peers.retain(|addr, peer| {
+        let (mut idle, mut initiating) = (Vec::new(), Vec::new());
+        for (addr, peer) in &mut self.peers {
             let ipv6 = peer.direct.as_ref().is_some_and(|d| d.addr.is_ipv6());
             if ipv6 || peer.punch.as_ref().is_some_and(|p| now >= p.until) {
                 let ended = peer.punch.take().is_some();
@@ -607,17 +601,17 @@ impl Paths {
                 }
             }
             if peer.punch.is_none() && now.saturating_duration_since(peer.seen) >= PEER_IDLE {
-                for from in &peer.proven {
-                    proven.remove(from);
-                }
-                return false;
+                idle.push(*addr);
+                continue;
             }
-            if allowed.contains(&peer.key) && peer.wants_to_initiate(now) {
+            if self.allowed.contains(&peer.key) && peer.wants_to_initiate(now) {
                 initiating.push(*addr);
             }
             upkeep(peer, now, out);
-            true
-        });
+        }
+        for addr in idle {
+            self.forget(&addr);
+        }
         self.initiate(initiating, now, out);
     }
 }

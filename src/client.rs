@@ -95,10 +95,7 @@ pub(crate) async fn connect_to(
             io::ErrorKind::ConnectionRefused,
             format!("relay closed the session: {reason:?}"),
         )),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "expected WELCOME from relay",
-        )),
+        _ => Err(wire::invalid("expected WELCOME from relay")),
     }
 }
 

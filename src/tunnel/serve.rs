@@ -13,6 +13,7 @@ use tokio::time::timeout;
 use super::pipe::pipe;
 use super::proto::{parse_request, Status, LIST, MAX_REQUEST_LEN};
 use super::Policy;
+use crate::wire::invalid;
 use crate::{peer_key, Endpoint, PublicKey};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
@@ -151,14 +152,11 @@ async fn handle_stream(
             return reply(&mut send, status, &[]).await;
         }
     };
-    let tcp = match timeout(UPSTREAM_TIMEOUT, TcpStream::connect(&target)).await {
-        Ok(Ok(tcp)) => tcp,
-        Ok(Err(e)) => {
+    let connected = timeout(UPSTREAM_TIMEOUT, TcpStream::connect(&target)).await;
+    let tcp = match connected.unwrap_or_else(|e| Err(e.into())) {
+        Ok(tcp) => tcp,
+        Err(e) => {
             warn!("{peer} -> {service} ({target}): {e}");
-            return reply(&mut send, Status::Unavailable, &[]).await;
-        }
-        Err(_) => {
-            warn!("{peer} -> {service} ({target}): no answer");
             return reply(&mut send, Status::Unavailable, &[]).await;
         }
     };
@@ -179,9 +177,7 @@ async fn reply(send: &mut SendStream, status: Status, body: &[u8]) -> io::Result
 }
 
 async fn write(to: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
-    timeout(REQUEST_TIMEOUT, to.write_all(bytes))
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    timeout(REQUEST_TIMEOUT, to.write_all(bytes)).await?
 }
 
 /// Resolves when a new policy no longer sends `service` of `peer` to `target`.
@@ -207,17 +203,12 @@ async fn read_request(recv: &mut (impl AsyncRead + Unpin)) -> io::Result<String>
                 return parse_request(&line);
             }
             if line.len() == MAX_REQUEST_LEN {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "request line too long",
-                ));
+                return Err(invalid("request line too long"));
             }
             line.push(byte);
         }
     };
-    timeout(REQUEST_TIMEOUT, read)
-        .await
-        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    timeout(REQUEST_TIMEOUT, read).await?
 }
 
 #[cfg(test)]
