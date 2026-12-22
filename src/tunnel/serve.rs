@@ -147,7 +147,7 @@ async fn handle_stream(
     let target = match resolved {
         Ok(target) => target,
         Err(status) => {
-            info!("{peer} -> {service}: {status}");
+            debug!("{peer} -> {service}: {status}");
             return reply(&mut send, status, &[]).await;
         }
     };
