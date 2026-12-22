@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use log::debug;
+use ring::hmac;
 
 use super::signal::{Nonce, ProbeKey, MAX_CANDIDATES};
 use super::socket::{is_initial, virtual_addr};
@@ -77,7 +78,7 @@ struct Peer {
     candidates: Vec<SocketAddr>,
     proven: Vec<SocketAddr>,
     direct: Option<Direct>,
-    nonce: Nonce,
+    nonce_key: hmac::Key,
     mine: ProbeKey,
     /// The peer's probe key, from its CANDIDATES.
     theirs: Option<PublicKey>,
@@ -100,6 +101,10 @@ struct Punch {
     awaiting_answer: bool,
     next_offer: Instant,
     probe_from: Instant,
+}
+
+fn nonce_key() -> hmac::Key {
+    hmac::Key::new(hmac::HMAC_SHA256, &random::<32>())
 }
 
 pub(crate) fn elapsed(since: Option<Instant>, now: Instant, gap: Duration) -> bool {
@@ -145,6 +150,11 @@ impl Direct {
 }
 
 impl Peer {
+    fn nonce(&self, to: SocketAddr) -> Nonce {
+        let tag = hmac::sign(&self.nonce_key, to.to_string().as_bytes());
+        *tag.as_ref().first_chunk().unwrap()
+    }
+
     fn hear(&mut self, from: SocketAddr, now: Instant) {
         if let Some(direct) = self.direct.as_mut().filter(|d| d.addr == from) {
             direct.heard = now;
@@ -189,12 +199,11 @@ impl Peer {
     }
 
     fn probe_candidates(&self, out: &mut Vec<Action>) {
-        let (nonce, mine) = (self.nonce, self.mine);
-        out.extend(
-            self.targets()
-                .into_iter()
-                .map(|to| Action::Probe { to, nonce, mine }),
-        );
+        out.extend(self.targets().into_iter().map(|to| Action::Probe {
+            to,
+            nonce: self.nonce(to),
+            mine: self.mine,
+        }));
     }
 
     /// During a punch the candidates only grow, to at most MAX_CANDIDATES,
@@ -214,7 +223,6 @@ impl Peer {
     /// Opens `addrs` during a punch and holds probing back until the openers
     /// have left.
     fn open(&mut self, addrs: Vec<SocketAddr>, now: Instant, out: &mut Vec<Action>) {
-        let (nonce, mine) = (self.nonce, self.mine);
         let Some(punch) = &mut self.punch else {
             return;
         };
@@ -222,7 +230,11 @@ impl Peer {
             return;
         }
         punch.probe_from = punch.probe_from.max(now + OPENER_LEAD);
-        out.extend(addrs.into_iter().map(|to| Action::Open { to, nonce, mine }));
+        out.extend(addrs.into_iter().map(|to| Action::Open {
+            to,
+            nonce: self.nonce(to),
+            mine: self.mine,
+        }));
     }
 
     fn knows(&self, addr: &SocketAddr) -> bool {
@@ -270,7 +282,7 @@ impl Paths {
             candidates: Vec::new(),
             proven: Vec::new(),
             direct: None,
-            nonce: random(),
+            nonce_key: nonce_key(),
             mine: ProbeKey::random(),
             theirs: None,
             punch: None,
@@ -497,7 +509,9 @@ impl Paths {
             && peer.direct.is_none()
             && peer.punch.is_none()
             && elapsed(peer.punched, now, RESPOND_GAP);
-        self.prove(addr, from);
+        if self.proven.get(&from).is_none_or(|owner| *owner == addr) {
+            self.prove(addr, from);
+        }
         let Some(peer) = self.peers.get_mut(&addr) else {
             return;
         };
@@ -516,18 +530,18 @@ impl Paths {
         let Some(peer) = self.peers.get_mut(&addr) else {
             return;
         };
-        if nonce != peer.nonce || !peer.knows(&from) {
+        if nonce != peer.nonce(from) || !peer.knows(&from) {
             debug!(
                 "ack from {key} at {from} ignored: {}",
-                if nonce != peer.nonce {
-                    "stale nonce"
+                if nonce != peer.nonce(from) {
+                    "wrong nonce"
                 } else {
                     "unknown address"
                 }
             );
             return;
         }
-        peer.nonce = random();
+        peer.nonce_key = nonce_key();
         let switch = peer.direct.as_ref().is_none_or(|d| {
             d.addr != from && (!d.trusted(now) || (from.is_ipv6() && d.addr.is_ipv4()))
         });
@@ -552,7 +566,9 @@ impl Paths {
         };
         if !peer.proven.contains(&from) {
             if peer.proven.len() == MAX_CANDIDATES {
-                self.proven.remove(&peer.proven.remove(0));
+                let direct = peer.direct.as_ref().map(|d| d.addr);
+                let oldest = peer.proven.iter().position(|a| Some(*a) != direct);
+                self.proven.remove(&peer.proven.remove(oldest.unwrap_or(0)));
             }
             peer.proven.push(from);
         }
@@ -618,11 +634,12 @@ fn upkeep(peer: &mut Peer, now: Instant, out: &mut Vec<Action>) {
     let silent = now.saturating_duration_since(direct.heard);
     let due = silent >= KEEPALIVE || (!direct.trusted(now) && active);
     if due && peer.punch.is_none() && elapsed(direct.probed, now, PROBE_GAP) {
+        let to = direct.addr;
         direct.probed = Some(now);
         direct.unanswered.get_or_insert(now);
         out.push(Action::Probe {
-            to: direct.addr,
-            nonce: peer.nonce,
+            to,
+            nonce: peer.nonce(to),
             mine: peer.mine,
         });
     }
@@ -659,7 +676,9 @@ mod tests {
     fn nonce_for(out: &[Action], target: SocketAddr) -> Nonce {
         out.iter()
             .find_map(|a| match a {
-                Action::Probe { to, nonce, .. } if *to == target => Some(*nonce),
+                Action::Probe { to, nonce, .. } | Action::Open { to, nonce, .. } => {
+                    (*to == target).then_some(*nonce)
+                }
                 _ => None,
             })
             .expect("probe sent")
@@ -703,6 +722,7 @@ mod tests {
         assert_eq!(paths.route(&virt, now), Some((key, None)));
         paths.tick(now + TICK, &mut out);
         assert_eq!(probes(&out), [v6, v4]);
+        assert_ne!(nonce_for(&out, v4), nonce_for(&out, v6));
         nonce_for(&out, v4)
     }
 
@@ -712,22 +732,28 @@ mod tests {
         let key = PublicKey([1; 32]);
         let now = Instant::now();
         let nonce = punching(&mut paths, key, now);
-        let v4 = addr("198.51.100.1:1000");
+        let (v4, v6) = (addr("198.51.100.1:1000"), addr("[2001:db8::1]:1000"));
+        let v6_nonce = paths.peers[&virtual_addr(&key)].nonce(v6);
 
         paths.on_ack(key, addr("203.0.113.9:1000"), nonce, now);
         assert_eq!(paths.direct(&key), None, "ACK from a non-candidate");
+        paths.on_ack(key, v6, nonce, now);
+        assert_eq!(paths.direct(&key), None, "the nonce of another address");
 
         paths.on_ack(key, v4, nonce, now);
         assert_eq!(paths.direct(&key), Some(v4));
+        let mut out = Vec::new();
+        for port in 1..=MAX_CANDIDATES as u16 {
+            paths.on_probe(key, SocketAddr::new(v4.ip(), port), now, &mut out);
+        }
         assert_eq!(paths.quic_from(v4, SHORT, now), Some(virtual_addr(&key)));
         for initial in [0xC3, 0x83] {
             assert_eq!(paths.quic_from(v4, &[initial], now), None, "{initial:#x}");
         }
         assert_eq!(paths.quic_from(addr("203.0.113.9:1000"), SHORT, now), None);
 
-        let v6 = addr("[2001:db8::1]:1000");
-        paths.on_ack(key, v6, nonce, now);
-        assert_eq!(paths.direct(&key), Some(v4), "a used nonce counts once");
+        paths.on_ack(key, v6, v6_nonce, now);
+        assert_eq!(paths.direct(&key), Some(v4), "earlier nonces are stale");
     }
 
     #[test]
@@ -847,11 +873,12 @@ mod tests {
         let mut paths = Paths::default();
         let key = PublicKey([7; 32]);
         let now = Instant::now();
-        let nonce = punching(&mut paths, key, now);
+        punching(&mut paths, key, now);
         let learned = addr("203.0.113.5:7000");
         let mut out = Vec::new();
         paths.on_probe(key, learned, now, &mut out);
-        paths.on_ack(key, learned, nonce, now);
+        paths.tick(now + TICK, &mut out);
+        paths.on_ack(key, learned, nonce_for(&out, learned), now);
         assert_eq!(paths.direct(&key), Some(learned));
 
         paths.on_candidates(
@@ -892,7 +919,7 @@ mod tests {
         let named = addr("198.51.100.9:9");
         paths.on_candidates(key, PublicKey(random()), true, vec![named], now, &mut out);
         paths.on_probe(key, named, now, &mut out);
-        paths.on_ack(key, named, paths.peers[&virt].nonce, now);
+        paths.on_ack(key, named, paths.peers[&virt].nonce(named), now);
         paths.tick(now + TICK, &mut out);
         assert!(out.is_empty(), "{out:?}");
         assert_eq!(paths.quic_from(named, SHORT, now), None);
@@ -1028,6 +1055,9 @@ mod tests {
             allowed(&mut paths, key, now);
             paths.on_probe(key, shared, now, &mut out);
         }
+        assert_eq!(paths.quic_from(shared, SHORT, now), Some(virtual_addr(&a)));
+        paths.on_candidates(b, PublicKey(random()), false, vec![shared], now, &mut out);
+        paths.on_ack(b, shared, paths.peers[&virtual_addr(&b)].nonce(shared), now);
         for port in 1..=MAX_CANDIDATES as u16 {
             let from = SocketAddr::new(addr("203.0.113.1:1").ip(), port);
             paths.on_probe(a, from, now, &mut out);
