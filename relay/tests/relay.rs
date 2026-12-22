@@ -876,6 +876,42 @@ async fn tunnel_pipe_ends_when_its_stream_stops_being_read() {
         .await
         .expect("the pipe outlived its reader");
     assert!(piped.unwrap().is_err());
+
+    for _ in 0..24 {
+        let ((send, recv, tcp), (mut far_send, mut far_recv, mut far_tcp)) =
+            pipe_ends(&dialed, &accepted).await;
+        let stop = send.stopped();
+        far_send.finish().unwrap();
+        far_recv.stop(VarInt::from_u32(1)).unwrap();
+        far_tcp.shutdown().await.unwrap();
+        stop.await.unwrap();
+        far_send.stopped().await.unwrap();
+        tcp.peek(&mut [0]).await.unwrap();
+        let piped = tunnel::pipe(send, recv, tcp).await;
+        assert!(
+            piped.is_err(),
+            "a stop that came with both ends passed as a clean end"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tunnel_pipe_ends_when_its_connection_is_lost() {
+    let h = start(0, 16).await;
+    let a = endpoint(&h, SecretKey::generate()).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    let (dialed, accepted) = connected(&a, &b).await;
+    let ((send, recv, tcp), (mut far_send, _far_recv, _far_tcp)) =
+        pipe_ends(&dialed, &accepted).await;
+
+    let piped = tokio::spawn(tunnel::pipe(send, recv, tcp));
+    far_send.finish().unwrap();
+    far_send.stopped().await.unwrap();
+    accepted.close(VarInt::from_u32(0), b"gone");
+    let piped = tokio::time::timeout(Duration::from_secs(10), piped)
+        .await
+        .expect("the pipe outlived its connection");
+    assert!(piped.unwrap().is_err());
 }
 
 #[tokio::test]

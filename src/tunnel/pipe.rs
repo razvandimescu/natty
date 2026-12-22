@@ -38,8 +38,9 @@ impl Ends {
     async fn run(mut self) -> io::Result<()> {
         let stopped = self.send.stopped();
         let piped = tokio::select! {
+            biased;
+            Ok(Some(_)) | Err(_) = stopped => Err(io::ErrorKind::ConnectionReset.into()),
             piped = splice(tokio::io::join(&mut self.recv, &mut self.send), &mut self.tcp) => piped,
-            Ok(Some(_)) = stopped => Err(io::ErrorKind::ConnectionReset.into()),
         };
         self.done = piped.is_ok();
         piped
