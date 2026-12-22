@@ -81,7 +81,7 @@ Punch message: `magic (4) | type (1) | signer (32) | body | signature (64)`. The
 - The receiver ignores unspecified, link-local, multicast and broadcast addresses. It ignores a loopback address unless its own candidates hold one, as with a relay on the same host.
 - The receiver ignores private addresses (RFC 1918, RFC 6598, unique local) unless the sender also names a public address of the receiver. Then the two are behind the same NAT.
 - During a punch, CANDIDATES only add addresses, to at most 8. Each new address gets one opener.
-- A PROBE from `S` with the probe key of `K` gets a PROBE_ACK to `S` with the same nonce. `S` then becomes proven for `K` only, unless `S` is proven for another key. Only a PROBE_ACK can move an address to another key.
+- A PROBE from `S` with the probe key of `K` gets a PROBE_ACK to `S` with the same nonce. `S` then becomes proven for `K` only. If `S` is proven for another key, `S` becomes a candidate of `K` instead. Only a PROBE_ACK can move an address to another key. The key that loses `S` also loses its direct path through `S`.
 - Each address that an endpoint probes gets a different nonce. A PROBE_ACK counts only if it comes from a candidate or proven address of `K` and holds the current nonce of that address. When a PROBE_ACK counts, all nonces for `K` change.
 - An endpoint keeps 8 proven addresses for each key. It never drops the address of the direct path to make space.
 

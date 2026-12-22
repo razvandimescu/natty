@@ -511,6 +511,8 @@ impl Paths {
             && elapsed(peer.punched, now, RESPOND_GAP);
         if self.proven.get(&from).is_none_or(|owner| *owner == addr) {
             self.prove(addr, from);
+        } else if let Some(peer) = self.peers.get_mut(&addr) {
+            peer.add_candidates(vec![from], now, out);
         }
         let Some(peer) = self.peers.get_mut(&addr) else {
             return;
@@ -575,6 +577,10 @@ impl Paths {
         if let Some(owner) = self.proven.insert(from, addr).filter(|o| *o != addr) {
             if let Some(previous) = self.peers.get_mut(&owner) {
                 previous.proven.retain(|a| *a != from);
+                if previous.direct.as_ref().is_some_and(|d| d.addr == from) {
+                    previous.direct = None;
+                    previous.punched = None;
+                }
             }
         }
     }
@@ -1051,13 +1057,15 @@ mod tests {
         let now = Instant::now();
         let mut out = Vec::new();
         let shared = addr("198.51.100.10:5000");
-        for key in [a, b] {
-            allowed(&mut paths, key, now);
-            paths.on_probe(key, shared, now, &mut out);
-        }
+        allowed(&mut paths, a, now);
+        paths.on_probe(a, shared, now, &mut out);
+        paths.on_ack(a, shared, paths.peers[&virtual_addr(&a)].nonce(shared), now);
+        allowed(&mut paths, b, now);
+        out.clear();
+        paths.on_probe(b, shared, now, &mut out);
         assert_eq!(paths.quic_from(shared, SHORT, now), Some(virtual_addr(&a)));
-        paths.on_candidates(b, PublicKey(random()), false, vec![shared], now, &mut out);
-        paths.on_ack(b, shared, paths.peers[&virtual_addr(&b)].nonce(shared), now);
+        paths.on_ack(b, shared, nonce_for(&out, shared), now);
+        assert_eq!(paths.direct(&a), None, "a lost the address of its path");
         for port in 1..=MAX_CANDIDATES as u16 {
             let from = SocketAddr::new(addr("203.0.113.1:1").ip(), port);
             paths.on_probe(a, from, now, &mut out);
