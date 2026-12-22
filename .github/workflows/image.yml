@@ -10,17 +10,23 @@ on:
 permissions:
   contents: read
 
+# The tag v1.2.3 gives natty:v1.2.3 and natty-relay:v1.2.3. A pull request builds the images and does not push them.
 env:
   REGISTRY: ghcr.io/${{ github.repository_owner }}
-  # The tag v1.2.3 gives natty:v1.2.3 and natty-relay:v1.2.3. A pull request builds the images and does not push them.
-  TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'pr' }}
 
 jobs:
   images:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: amd64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
       packages: write
+    env:
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'pr' }}-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,5 +55,22 @@ jobs:
           echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker push "$REGISTRY/natty:$TAG"
           docker push "$REGISTRY/natty-relay:$TAG"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  tag:
+    if: github.ref_type == 'tag'
+    needs: images
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Combine
+        run: |
+          echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for image in natty natty-relay; do
+            docker buildx imagetools create --tag "$REGISTRY/$image:$GITHUB_REF_NAME" \
+              "$REGISTRY/$image:$GITHUB_REF_NAME-amd64" "$REGISTRY/$image:$GITHUB_REF_NAME-arm64"
+          done
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
