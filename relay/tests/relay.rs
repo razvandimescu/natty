@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use natty::quinn::Connection;
+use natty::quinn::{Connection, RecvStream, SendStream, VarInt};
 use natty::tunnel::{self, OpenError, Policy, Status};
 use natty::wire::{self, CloseReason, Frame};
 use natty::{Endpoint, PublicKey, SecretKey};
@@ -798,13 +798,145 @@ async fn tunnel_ends_an_open_stream_when_its_grant_goes() {
     tx.send_replace(granted(&[]));
     let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(1024))
         .await
-        .expect("the stream outlived its grant")
-        .unwrap();
-    assert!(rest.is_empty());
+        .expect("the stream outlived its grant");
+    assert!(
+        matches!(
+            rest,
+            Err(natty::quinn::ReadToEndError::Read(natty::quinn::ReadError::Reset(code)))
+                if code == natty::quinn::VarInt::from_u32(1)
+        ),
+        "{rest:?}"
+    );
     assert!(matches!(
         tunnel::open(&conn, "echo").await,
         Err(OpenError::Refused(Status::Denied))
     ));
+}
+
+#[tokio::test]
+async fn tunnel_resets_the_upstream_connection_of_a_cut_transfer() {
+    let h = start(0, 16).await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstreams = HashMap::from([(
+        "svc".to_string(),
+        upstream.local_addr().unwrap().to_string(),
+    )]);
+    let (tx, dialer, conn) = tunnel_pair(&h, |_| Policy::default()).await;
+    tx.send_replace(Policy {
+        grants: grants(dialer.public_key(), &["svc"]),
+        upstreams,
+    });
+    let (mut send, _recv) = tunnel::open(&conn, "svc").await.unwrap();
+    let (mut service, _) = upstream.accept().await.unwrap();
+    send.write_all(b"half").await.unwrap();
+    let mut half = [0; 4];
+    service.read_exact(&mut half).await.unwrap();
+
+    conn.close(0u32.into(), b"cut");
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(10), service.read_to_end(&mut rest))
+        .await
+        .expect("the upstream connection stayed open");
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+async fn pipe_ends(
+    dialed: &Connection,
+    accepted: &Connection,
+) -> (
+    (SendStream, RecvStream, TcpStream),
+    (SendStream, RecvStream, TcpStream),
+) {
+    let (mut send, recv) = dialed.open_bi().await.unwrap();
+    send.write_all(b"x").await.unwrap();
+    let (far_send, mut far_recv) = accepted.accept_bi().await.unwrap();
+    far_recv.read_exact(&mut [0; 1]).await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (tcp, far_tcp) = tokio::join!(
+        TcpStream::connect(listener.local_addr().unwrap()),
+        listener.accept()
+    );
+    (
+        (send, recv, tcp.unwrap()),
+        (far_send, far_recv, far_tcp.unwrap().0),
+    )
+}
+
+#[tokio::test]
+async fn tunnel_pipe_dropped_before_it_runs_resets_both_ends() {
+    let h = start(0, 16).await;
+    let a = endpoint(&h, SecretKey::generate()).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    let (dialed, accepted) = connected(&a, &b).await;
+    let ((send, recv, tcp), (_far_send, mut far_recv, mut far_tcp)) =
+        pipe_ends(&dialed, &accepted).await;
+
+    drop(tunnel::pipe(send, recv, tcp));
+    let rest = far_recv.read_to_end(64).await;
+    assert!(
+        matches!(
+            rest,
+            Err(natty::quinn::ReadToEndError::Read(natty::quinn::ReadError::Reset(code)))
+                if code == VarInt::from_u32(1)
+        ),
+        "{rest:?}"
+    );
+    let end = far_tcp.read(&mut [0; 1]).await;
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
+}
+
+#[tokio::test]
+async fn tunnel_pipe_ends_when_its_stream_stops_being_read() {
+    let h = start(0, 16).await;
+    let a = endpoint(&h, SecretKey::generate()).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    let (dialed, accepted) = connected(&a, &b).await;
+    let ((send, recv, tcp), (mut far_send, mut far_recv, _far_tcp)) =
+        pipe_ends(&dialed, &accepted).await;
+
+    let piped = tokio::spawn(tunnel::pipe(send, recv, tcp));
+    far_send.finish().unwrap();
+    far_recv.stop(VarInt::from_u32(1)).unwrap();
+    let piped = tokio::time::timeout(Duration::from_secs(10), piped)
+        .await
+        .expect("the pipe outlived its reader");
+    assert!(piped.unwrap().is_err());
+
+    for _ in 0..24 {
+        let ((send, recv, tcp), (mut far_send, mut far_recv, mut far_tcp)) =
+            pipe_ends(&dialed, &accepted).await;
+        let stop = send.stopped();
+        far_send.finish().unwrap();
+        far_recv.stop(VarInt::from_u32(1)).unwrap();
+        far_tcp.shutdown().await.unwrap();
+        stop.await.unwrap();
+        far_send.stopped().await.unwrap();
+        tcp.peek(&mut [0]).await.unwrap();
+        let piped = tunnel::pipe(send, recv, tcp).await;
+        assert!(
+            piped.is_err(),
+            "a stop that came with both ends passed as a clean end"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tunnel_pipe_ends_when_its_connection_is_lost() {
+    let h = start(0, 16).await;
+    let a = endpoint(&h, SecretKey::generate()).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    let (dialed, accepted) = connected(&a, &b).await;
+    let ((send, recv, tcp), (mut far_send, _far_recv, _far_tcp)) =
+        pipe_ends(&dialed, &accepted).await;
+
+    let piped = tokio::spawn(tunnel::pipe(send, recv, tcp));
+    far_send.finish().unwrap();
+    far_send.stopped().await.unwrap();
+    accepted.close(VarInt::from_u32(0), b"gone");
+    let piped = tokio::time::timeout(Duration::from_secs(10), piped)
+        .await
+        .expect("the pipe outlived its connection");
+    assert!(piped.unwrap().is_err());
 }
 
 #[tokio::test]
