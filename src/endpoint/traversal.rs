@@ -10,7 +10,7 @@ use tokio::time::{interval, sleep, timeout};
 
 use super::net::Udp;
 use super::paths::{elapsed, Action, Paths, TICK};
-use super::signal::{self, Message, Nonce};
+use super::signal::{self, Message};
 use super::socket::Packet;
 use crate::key::random;
 use crate::wire::{Frame, Welcome};
@@ -153,7 +153,6 @@ impl Traversal {
         if actions.is_empty() {
             return;
         }
-        let mut sealed: Option<(Nonce, Vec<u8>)> = None;
         let local = self.paths.lock().unwrap().local().to_vec();
         for action in actions.drain(..) {
             match action {
@@ -169,16 +168,13 @@ impl Traversal {
                     let _ = self.relay.try_send(Frame::Send { dst: to, data });
                 }
                 Action::Probe { to, nonce, mine } | Action::Open { to, nonce, mine } => {
-                    let (_, probe) = match &mut sealed {
-                        Some(cached) if cached.0 == nonce => cached,
-                        slot => slot.insert((nonce, Message::Probe(nonce).seal(&mine.secret()))),
-                    };
+                    let probe = Message::Probe(nonce).seal(&mine.secret());
                     if matches!(action, Action::Open { .. }) {
                         trace!("opener to {to}");
-                        self.udp.send_with_ttl(probe, to, OPENER_TTL);
+                        self.udp.send_with_ttl(&probe, to, OPENER_TTL);
                     } else {
                         trace!("probe to {to}");
-                        self.udp.send_to(probe, to);
+                        self.udp.send_to(&probe, to);
                     }
                 }
             }

@@ -63,6 +63,7 @@ impl PeerTls {
         let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic));
         config
             .transport_config(transport())
+            .migration(false)
             .max_incoming(64)
             .incoming_buffer_size_total(1 << 20);
         Ok(config)
@@ -320,6 +321,13 @@ mod tests {
             server.read_hs(&hello),
             Err(PeerIncompatible::NoKxGroupsInCommon.into())
         );
+    }
+
+    #[test]
+    fn a_connection_stays_on_the_address_it_started_from() {
+        let tls = PeerTls::new(&SecretKey::generate(), &[]).unwrap();
+        let config = format!("{:?}", tls.server_config().unwrap());
+        assert!(config.contains("migration: false"), "{config}");
     }
 
     #[test]

@@ -10,6 +10,7 @@ The reasons for the security rules are in [research.md](research.md#wire-decisio
 - Each side lets its peer open 32 bidirectional streams at once and no unidirectional streams. A further stream waits until another one ends.
 - Each side lets its peer send 512 KiB on a stream and 2 MiB on a connection before it reads them. Each side also keeps at most 2 MiB of sent data that its peer did not acknowledge.
 - An endpoint holds at most 64 handshakes that the application has not accepted, with 1 MiB of their packets in total. It drops the Initials of further handshakes.
+- QUIC connection migration is off. An endpoint drops a packet of a connection if the packet comes from another key.
 - Only allowed keys learn the addresses of an endpoint and get a direct path. A dial allows the dialed key.
 
 ## Relay session (TCP)
@@ -80,8 +81,9 @@ Punch message: `magic (4) | type (1) | signer (32) | body | signature (64)`. The
 - The receiver ignores unspecified, link-local, multicast and broadcast addresses. It ignores a loopback address unless its own candidates hold one, as with a relay on the same host.
 - The receiver ignores private addresses (RFC 1918, RFC 6598, unique local) unless the sender also names a public address of the receiver. Then the two are behind the same NAT.
 - During a punch, CANDIDATES only add addresses, to at most 8. Each new address gets one opener.
-- A PROBE from `S` with the probe key of `K` gets a PROBE_ACK to `S` with the same nonce. `S` then becomes proven for `K` only.
-- A PROBE_ACK counts only if it comes from a candidate or proven address of `K` and holds the current nonce. Each nonce counts once.
+- A PROBE from `S` with the probe key of `K` gets a PROBE_ACK to `S` with the same nonce. `S` then becomes proven for `K` only. If `S` is proven for another key, the endpoint probes `S` for `K` instead, in one slot apart from the 8 candidates. Only a PROBE_ACK can move an address to another key. The key that loses `S` also loses its direct path through `S`.
+- Each address that an endpoint probes gets a different nonce. A PROBE_ACK counts only if it comes from a candidate or proven address of `K` and holds the current nonce of that address. When a PROBE_ACK counts, all nonces for `K` change.
+- An endpoint keeps 8 proven addresses for each key. It never drops the address of the direct path to make space.
 
 ## Tunnel
 
