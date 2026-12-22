@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,10 +76,49 @@ async fn connect(h: &Harness, key: &SecretKey) -> Session {
         .1
 }
 
-async fn next(s: &mut (impl AsyncRead + Unpin)) -> Frame {
-    tokio::time::timeout(Duration::from_secs(5), wire::read_frame(s))
+async fn within<T>(secs: u64, late: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(secs), work)
         .await
-        .expect("timed out waiting for a frame")
+        .expect(late)
+}
+
+async fn send_data(s: &mut Session, dst: PublicKey, data: Vec<u8>) {
+    send(s, Frame::Send { dst, data }).await;
+}
+
+async fn pair() -> (Harness, Endpoint, Endpoint) {
+    let h = start(0, 16).await;
+    let a = endpoint(&h, SecretKey::generate()).await;
+    let b = endpoint(&h, SecretKey::generate()).await;
+    (h, a, b)
+}
+
+async fn transfer(from: &Connection, to: &Connection, payload: &[u8]) {
+    let ((), received) = tokio::join!(
+        async {
+            let (mut send, _recv) = from.open_bi().await.unwrap();
+            send.write_all(payload).await.unwrap();
+            send.finish().unwrap();
+            send.stopped().await.unwrap();
+        },
+        async {
+            let (_send, mut recv) = to.accept_bi().await.unwrap();
+            recv.read_to_end(2 << 20).await.unwrap()
+        }
+    );
+    assert_eq!(received, payload);
+}
+
+async fn close_code(conn: &Connection, late: &str) -> u64 {
+    match within(5, late, conn.closed()).await {
+        natty::quinn::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        other => panic!("{other}"),
+    }
+}
+
+async fn next(s: &mut (impl AsyncRead + Unpin)) -> Frame {
+    within(5, "timed out waiting for a frame", wire::read_frame(s))
+        .await
         .expect("read failed")
 }
 
@@ -125,14 +165,7 @@ async fn forwards_between_connected_keys() {
     );
     let mut sb = connect(&h, &b).await;
 
-    send(
-        &mut sa,
-        Frame::Send {
-            dst: b.public(),
-            data: b"hello".to_vec(),
-        },
-    )
-    .await;
+    send_data(&mut sa, b.public(), b"hello".to_vec()).await;
     assert_eq!(
         next(&mut sb).await,
         Frame::Recv {
@@ -140,14 +173,7 @@ async fn forwards_between_connected_keys() {
             data: b"hello".to_vec()
         }
     );
-    send(
-        &mut sb,
-        Frame::Send {
-            dst: a.public(),
-            data: b"back".to_vec(),
-        },
-    )
-    .await;
+    send_data(&mut sb, a.public(), b"back".to_vec()).await;
     assert_eq!(
         next(&mut sa).await,
         Frame::Recv {
@@ -177,14 +203,7 @@ async fn unconnected_destination_gets_peer_gone() {
     let mut s = connect(&h, &SecretKey::generate()).await;
     let absent = SecretKey::generate().public();
 
-    send(
-        &mut s,
-        Frame::Send {
-            dst: absent,
-            data: b"x".to_vec(),
-        },
-    )
-    .await;
+    send_data(&mut s, absent, b"x".to_vec()).await;
     assert_eq!(next(&mut s).await, Frame::PeerGone(absent));
     assert!(get(&h, "/health").await.contains("\nforwarded_frames 0\n"));
 }
@@ -198,14 +217,7 @@ async fn newest_session_replaces_older() {
     assert_eq!(next(&mut old).await, Frame::Close(CloseReason::Replaced));
 
     let mut sp = connect(&h, &peer).await;
-    send(
-        &mut sp,
-        Frame::Send {
-            dst: key.public(),
-            data: b"y".to_vec(),
-        },
-    )
-    .await;
+    send_data(&mut sp, key.public(), b"y".to_vec()).await;
     assert_eq!(
         next(&mut new).await,
         Frame::Recv {
@@ -274,14 +286,7 @@ async fn cap_charges_the_key_of_an_empty_datagram() {
     let mut sa = connect(&h, &a).await;
 
     for _ in 0..128 {
-        send(
-            &mut sa,
-            Frame::Send {
-                dst: b.public(),
-                data: Vec::new(),
-            },
-        )
-        .await;
+        send_data(&mut sa, b.public(), Vec::new()).await;
     }
     sync(&mut sa).await;
     let body = get(&h, "/health").await;
@@ -372,16 +377,9 @@ async fn session_that_stops_reading_is_closed() {
         send(&mut sa, datagram.clone()).await;
     }
 
-    tokio::time::timeout(Duration::from_secs(30), async {
+    within(30, "the relay kept a session that stopped reading", async {
         loop {
-            send(
-                &mut sa,
-                Frame::Send {
-                    dst: b.public(),
-                    data: vec![1],
-                },
-            )
-            .await;
+            send_data(&mut sa, b.public(), vec![1]).await;
             send(&mut sa, Frame::Ping([1; 8])).await;
             loop {
                 match next(&mut sa).await {
@@ -393,8 +391,7 @@ async fn session_that_stops_reading_is_closed() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     })
-    .await
-    .expect("the relay kept a session that stopped reading");
+    .await;
 }
 
 #[tokio::test]
@@ -447,13 +444,12 @@ async fn bound(h: &Harness, secret: SecretKey, alpn: &[u8]) -> Endpoint {
 }
 
 async fn punched(a: &Endpoint, b: &Endpoint) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within(10, "no direct path", async {
         while a.direct_addr(&b.public_key()).is_none() || b.direct_addr(&a.public_key()).is_none() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .expect("no direct path");
+    .await;
 }
 
 async fn echoed(dialer: &Endpoint, host: &Endpoint, request: &[u8]) -> (Connection, Vec<u8>) {
@@ -472,11 +468,10 @@ async fn echoed(dialer: &Endpoint, host: &Endpoint, request: &[u8]) -> (Connecti
         send.finish().unwrap();
         recv.read_to_end(1024).await.unwrap()
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    within(10, "QUIC exchange timed out", async {
         tokio::join!(accept, dial)
     })
     .await
-    .expect("QUIC exchange timed out")
 }
 
 async fn connected(a: &Endpoint, b: &Endpoint) -> (Connection, Connection) {
@@ -488,9 +483,7 @@ async fn connected(a: &Endpoint, b: &Endpoint) -> (Connection, Connection) {
 
 #[tokio::test]
 async fn a_connection_holds_at_most_its_window_for_a_peer_that_does_not_read() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (_h, a, b) = pair().await;
     let (conn, _accepted) = connected(&a, &b).await;
 
     let chunk = vec![0u8; 64 << 10];
@@ -513,9 +506,7 @@ async fn a_connection_holds_at_most_its_window_for_a_peer_that_does_not_read() {
 
 #[tokio::test]
 async fn endpoints_exchange_a_quic_stream_through_the_relay() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (h, a, b) = pair().await;
 
     let (accepted, answer) = echoed(&a, &b, b"over the relay").await;
     assert_eq!(answer, b"over the relay");
@@ -532,14 +523,10 @@ async fn endpoint_session_recovers_after_being_replaced() {
     let mut state = endpoint.relay_state();
 
     let _intruder = connect(&h, &SecretKey::from_seed(seed)).await;
-    tokio::time::timeout(Duration::from_secs(5), state.wait_for(Option::is_none))
-        .await
-        .expect("replacement not noticed")
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), state.wait_for(Option::is_some))
-        .await
-        .expect("session did not come back")
-        .unwrap();
+    let lost = state.wait_for(Option::is_none);
+    within(5, "replacement not noticed", lost).await.unwrap();
+    let back = state.wait_for(Option::is_some);
+    within(5, "session did not come back", back).await.unwrap();
 }
 
 async fn forwarded_bytes(h: &Harness) -> u64 {
@@ -552,9 +539,7 @@ async fn forwarded_bytes(h: &Harness) -> u64 {
 
 #[tokio::test]
 async fn endpoints_punch_a_direct_path_that_carries_the_data() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (h, a, b) = pair().await;
     b.allow(a.public_key());
     let (conn, accepted) = connected(&a, &b).await;
 
@@ -562,19 +547,7 @@ async fn endpoints_punch_a_direct_path_that_carries_the_data() {
 
     let before = forwarded_bytes(&h).await;
     let payload = vec![7u8; 1 << 20];
-    let ((), received) = tokio::join!(
-        async {
-            let (mut send, _recv) = conn.open_bi().await.unwrap();
-            send.write_all(&payload).await.unwrap();
-            send.finish().unwrap();
-            send.stopped().await.unwrap();
-        },
-        async {
-            let (_send, mut recv) = accepted.accept_bi().await.unwrap();
-            recv.read_to_end(2 << 20).await.unwrap()
-        }
-    );
-    assert_eq!(received, payload);
+    transfer(&conn, &accepted, &payload).await;
     let relayed = forwarded_bytes(&h).await - before;
     assert!(
         relayed < 16 * 1024,
@@ -582,9 +555,7 @@ async fn endpoints_punch_a_direct_path_that_carries_the_data() {
     );
 
     let before = forwarded_bytes(&h).await;
-    tokio::time::timeout(Duration::from_secs(3), connected(&a, &b))
-        .await
-        .expect("handshake stalled on the direct path");
+    within(3, "handshake stalled on the direct path", connected(&a, &b)).await;
     // The first Initial datagram of each side, padded to 1200 bytes.
     let relayed = forwarded_bytes(&h).await - before;
     assert!(relayed >= 2 * 1200, "{relayed} bytes relayed");
@@ -592,25 +563,11 @@ async fn endpoints_punch_a_direct_path_that_carries_the_data() {
 
 #[tokio::test]
 async fn unallowed_dialer_is_served_through_the_relay_only() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (h, a, b) = pair().await;
     let (conn, accepted) = connected(&a, &b).await;
 
     let payload = vec![7u8; 256 * 1024];
-    let ((), received) = tokio::join!(
-        async {
-            let (mut send, _recv) = conn.open_bi().await.unwrap();
-            send.write_all(&payload).await.unwrap();
-            send.finish().unwrap();
-            send.stopped().await.unwrap();
-        },
-        async {
-            let (_send, mut recv) = accepted.accept_bi().await.unwrap();
-            recv.read_to_end(1 << 20).await.unwrap()
-        }
-    );
-    assert_eq!(received, payload);
+    transfer(&conn, &accepted, &payload).await;
     // Longer than a punch, which the dialer starts at once.
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(a.direct_addr(&b.public_key()), None);
@@ -620,9 +577,7 @@ async fn unallowed_dialer_is_served_through_the_relay_only() {
 
 #[tokio::test]
 async fn idle_connection_outlives_the_quic_idle_timeout() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (_h, a, b) = pair().await;
     let (conn, accepted) = connected(&a, &b).await;
 
     // quinn's default idle timeout is 30 s.
@@ -633,16 +588,12 @@ async fn idle_connection_outlives_the_quic_idle_timeout() {
 
 #[tokio::test]
 async fn closed_endpoint_tells_its_peers_before_it_goes() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (_h, a, b) = pair().await;
     let (_conn, accepted) = connected(&a, &b).await;
 
     a.close().await;
     drop(a);
-    let reason = tokio::time::timeout(Duration::from_secs(5), accepted.closed())
-        .await
-        .expect("peer never heard the close");
+    let reason = within(5, "peer never heard the close", accepted.closed()).await;
     assert!(matches!(
         reason,
         natty::quinn::ConnectionError::ApplicationClosed(_)
@@ -755,9 +706,8 @@ async fn tunnel_opens_granted_services_and_refuses_the_rest() {
     let (mut send, mut recv) = tunnel::open(&conn, "Echo").await.unwrap();
     send.write_all(b"through the tunnel").await.unwrap();
     send.finish().unwrap();
-    let echoed = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(1024))
+    let echoed = within(10, "the upstream never answered", recv.read_to_end(1024))
         .await
-        .expect("the upstream never answered")
         .unwrap();
     assert_eq!(echoed, b"through the tunnel");
 
@@ -796,9 +746,7 @@ async fn tunnel_ends_an_open_stream_when_its_grant_goes() {
     assert_eq!(recv.read_u8().await.unwrap(), b'2');
 
     tx.send_replace(granted(&[]));
-    let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(1024))
-        .await
-        .expect("the stream outlived its grant");
+    let rest = within(10, "the stream outlived its grant", recv.read_to_end(1024)).await;
     assert!(
         matches!(
             rest,
@@ -834,9 +782,8 @@ async fn tunnel_resets_the_upstream_connection_of_a_cut_transfer() {
 
     conn.close(0u32.into(), b"cut");
     let mut rest = Vec::new();
-    let end = tokio::time::timeout(Duration::from_secs(10), service.read_to_end(&mut rest))
-        .await
-        .expect("the upstream connection stayed open");
+    let read = service.read_to_end(&mut rest);
+    let end = within(10, "the upstream connection stayed open", read).await;
     assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
@@ -864,9 +811,7 @@ async fn pipe_ends(
 
 #[tokio::test]
 async fn tunnel_pipe_dropped_before_it_runs_resets_both_ends() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (_h, a, b) = pair().await;
     let (dialed, accepted) = connected(&a, &b).await;
     let ((send, recv, tcp), (_far_send, mut far_recv, mut far_tcp)) =
         pipe_ends(&dialed, &accepted).await;
@@ -887,9 +832,7 @@ async fn tunnel_pipe_dropped_before_it_runs_resets_both_ends() {
 
 #[tokio::test]
 async fn tunnel_pipe_ends_when_its_stream_stops_being_read() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (_h, a, b) = pair().await;
     let (dialed, accepted) = connected(&a, &b).await;
     let ((send, recv, tcp), (mut far_send, mut far_recv, _far_tcp)) =
         pipe_ends(&dialed, &accepted).await;
@@ -897,9 +840,7 @@ async fn tunnel_pipe_ends_when_its_stream_stops_being_read() {
     let piped = tokio::spawn(tunnel::pipe(send, recv, tcp));
     far_send.finish().unwrap();
     far_recv.stop(VarInt::from_u32(1)).unwrap();
-    let piped = tokio::time::timeout(Duration::from_secs(10), piped)
-        .await
-        .expect("the pipe outlived its reader");
+    let piped = within(10, "the pipe outlived its reader", piped).await;
     assert!(piped.unwrap().is_err());
 
     for _ in 0..24 {
@@ -922,9 +863,7 @@ async fn tunnel_pipe_ends_when_its_stream_stops_being_read() {
 
 #[tokio::test]
 async fn tunnel_pipe_ends_when_its_connection_is_lost() {
-    let h = start(0, 16).await;
-    let a = endpoint(&h, SecretKey::generate()).await;
-    let b = endpoint(&h, SecretKey::generate()).await;
+    let (_h, a, b) = pair().await;
     let (dialed, accepted) = connected(&a, &b).await;
     let ((send, recv, tcp), (mut far_send, _far_recv, _far_tcp)) =
         pipe_ends(&dialed, &accepted).await;
@@ -933,9 +872,7 @@ async fn tunnel_pipe_ends_when_its_connection_is_lost() {
     far_send.finish().unwrap();
     far_send.stopped().await.unwrap();
     accepted.close(VarInt::from_u32(0), b"gone");
-    let piped = tokio::time::timeout(Duration::from_secs(10), piped)
-        .await
-        .expect("the pipe outlived its connection");
+    let piped = within(10, "the pipe outlived its connection", piped).await;
     assert!(piped.unwrap().is_err());
 }
 
@@ -955,9 +892,7 @@ async fn tunnel_gives_up_on_a_host_that_never_answers() {
         }
     });
     let answers = async { tokio::join!(tunnel::open(&conn, "echo"), tunnel::list(&conn)) };
-    let (opened, listed) = tokio::time::timeout(Duration::from_secs(25), answers)
-        .await
-        .expect("the dialer never gave up");
+    let (opened, listed) = within(25, "the dialer never gave up", answers).await;
     assert!(matches!(opened, Err(OpenError::Unreachable(_))));
     assert!(matches!(listed, Err(OpenError::Unreachable(_))));
 }
@@ -1003,14 +938,8 @@ async fn tunnel_closes_the_connections_of_a_key_that_goes() {
     }
 
     tx.send_replace(Policy::default());
-    let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed())
-        .await
-        .expect("the key that went kept its connection");
-    assert!(matches!(
-        closed,
-        natty::quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code == natty::quinn::VarInt::from_u32(3)
-    ));
+    let late = "the key that went kept its connection";
+    assert_eq!(close_code(&conn, late).await, 3);
     assert!(tunnel::list(&stranger_conn).await.unwrap().is_empty());
 }
 
@@ -1092,14 +1021,8 @@ async fn tunnel_closes_a_connection_whose_key_did_not_send_its_initials() {
     splice(stand_in, friend.public_key(), stranger, host_key);
 
     let conn = tunnel::dial(&friend, host_key).await.unwrap();
-    let closed = tokio::time::timeout(Duration::from_secs(5), conn.closed())
-        .await
-        .expect("the host served a key that did not send its Initials");
-    assert!(matches!(
-        closed,
-        natty::quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code == natty::quinn::VarInt::from_u32(1)
-    ));
+    let late = "the host served a key that did not send its Initials";
+    assert_eq!(close_code(&conn, late).await, 1);
 }
 
 #[tokio::test]
@@ -1144,14 +1067,8 @@ async fn tunnel_closes_a_connection_whose_grant_went_during_its_handshake() {
     };
     let (conn, ()) = tokio::join!(tunnel::dial(&friend, host_key), held);
 
-    let closed = tokio::time::timeout(Duration::from_secs(5), conn.unwrap().closed())
-        .await
-        .expect("the host kept a connection whose grant went during its handshake");
-    assert!(matches!(
-        closed,
-        natty::quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code == natty::quinn::VarInt::from_u32(3)
-    ));
+    let late = "the host kept a connection whose grant went during its handshake";
+    assert_eq!(close_code(&conn.unwrap(), late).await, 3);
 }
 
 #[tokio::test]
@@ -1178,9 +1095,8 @@ async fn stranger_connection_resumes_after_256_other_strangers_arrive() {
     out.write_all(b"again").await.unwrap();
 
     let mut answer = [0u8; 5];
-    tokio::time::timeout(Duration::from_secs(5), back.read_exact(&mut answer))
-        .await
-        .expect("the host stopped sending to the stranger")
-        .unwrap();
+    let read = back.read_exact(&mut answer);
+    let read = within(5, "the host stopped sending to the stranger", read).await;
+    read.unwrap();
     assert_eq!(&answer, b"reply");
 }

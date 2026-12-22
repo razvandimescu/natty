@@ -717,32 +717,50 @@ mod tests {
         paths.touch(key, now)
     }
 
-    /// A dialed peer whose candidates `v4` and `v6` arrived; returns the nonce.
-    fn punching(paths: &mut Paths, key: PublicKey, now: Instant) -> Nonce {
-        let (v4, v6) = (addr("198.51.100.1:1000"), addr("[2001:db8::1]:1000"));
-        let virt = allowed(paths, key, now);
+    fn friend() -> (Paths, PublicKey, Instant) {
+        let (mut paths, key, now) = (Paths::default(), PublicKey([1; 32]), Instant::now());
+        allowed(&mut paths, key, now);
+        (paths, key, now)
+    }
+
+    fn tick(paths: &mut Paths, now: Instant) -> Vec<Action> {
         let mut out = Vec::new();
         paths.tick(now, &mut out);
-        assert_eq!(offers(&out), [true]);
-        out.clear();
-        paths.on_candidates(key, PublicKey(random()), false, vec![v4, v6], now, &mut out);
+        out
+    }
+
+    fn candidates(
+        paths: &mut Paths,
+        key: PublicKey,
+        reply: bool,
+        addrs: Vec<SocketAddr>,
+        now: Instant,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        paths.on_candidates(key, PublicKey(random()), reply, addrs, now, &mut out);
+        out
+    }
+
+    /// A dialed peer whose candidates `v4` and `v6` arrived; returns `v4` and its nonce.
+    fn punching() -> (Paths, PublicKey, Instant, SocketAddr, Nonce) {
+        let (v4, v6) = (addr("198.51.100.1:1000"), addr("[2001:db8::1]:1000"));
+        let (mut paths, key, now) = friend();
+        assert_eq!(offers(&tick(&mut paths, now)), [true]);
+        let mut out = candidates(&mut paths, key, false, vec![v4, v6], now);
         assert!(offers(&out).is_empty(), "an answer is not answered");
         assert_eq!(openers(&out), [v6, v4]);
         assert!(probes(&out).is_empty(), "probes wait for the openers");
-        assert_eq!(paths.route(&virt, now), Some((key, None)));
+        assert_eq!(paths.route(&virtual_addr(&key), now), Some((key, None)));
         paths.tick(now + TICK, &mut out);
         assert_eq!(probes(&out), [v6, v4]);
         assert_ne!(nonce_for(&out, v4), nonce_for(&out, v6));
-        nonce_for(&out, v4)
+        (paths, key, now, v4, nonce_for(&out, v4))
     }
 
     #[test]
     fn acknowledged_probe_becomes_the_trusted_path() {
-        let mut paths = Paths::default();
-        let key = PublicKey([1; 32]);
-        let now = Instant::now();
-        let nonce = punching(&mut paths, key, now);
-        let (v4, v6) = (addr("198.51.100.1:1000"), addr("[2001:db8::1]:1000"));
+        let (mut paths, key, now, v4, nonce) = punching();
+        let v6 = addr("[2001:db8::1]:1000");
         let v6_nonce = paths.peers[&virtual_addr(&key)].nonce(v6);
 
         paths.on_ack(key, addr("203.0.113.9:1000"), nonce, now);
@@ -752,9 +770,8 @@ mod tests {
 
         paths.on_ack(key, v4, nonce, now);
         assert_eq!(paths.direct(&key), Some(v4));
-        let mut out = Vec::new();
         for port in 1..=MAX_CANDIDATES as u16 {
-            paths.on_probe(key, SocketAddr::new(v4.ip(), port), now, &mut out);
+            paths.on_probe(key, SocketAddr::new(v4.ip(), port), now, &mut Vec::new());
         }
         assert_eq!(paths.quic_from(v4, SHORT, now), Some(virtual_addr(&key)));
         for initial in [0xC3, 0x83] {
@@ -768,39 +785,29 @@ mod tests {
 
     #[test]
     fn ipv6_replaces_a_trusted_ipv4_path_and_ends_the_punch() {
-        let mut paths = Paths::default();
-        let key = PublicKey([2; 32]);
-        let now = Instant::now();
-        let nonce = punching(&mut paths, key, now);
-        paths.on_ack(key, addr("198.51.100.1:1000"), nonce, now);
+        let (mut paths, key, now, v4, nonce) = punching();
+        paths.on_ack(key, v4, nonce, now);
 
-        let mut out = Vec::new();
-        paths.tick(now + TICK * 2, &mut out);
+        let out = tick(&mut paths, now + TICK * 2);
         let v6 = addr("[2001:db8::1]:1000");
         paths.on_ack(key, v6, nonce_for(&out, v6), now + TICK * 2);
         assert_eq!(paths.direct(&key), Some(v6));
 
-        out.clear();
-        paths.tick(now + TICK * 3, &mut out);
+        let out = tick(&mut paths, now + TICK * 3);
         assert!(out.is_empty(), "punch continued: {out:?}");
     }
 
     #[test]
     fn silent_path_becomes_untrusted_then_is_dropped() {
-        let mut paths = Paths::default();
-        let key = PublicKey([3; 32]);
-        let start = Instant::now();
-        let nonce = punching(&mut paths, key, start);
-        let v4 = addr("198.51.100.1:1000");
+        let (mut paths, key, start, v4, nonce) = punching();
         paths.on_ack(key, v4, nonce, start);
         let virt = virtual_addr(&key);
 
-        let mut out = Vec::new();
         let mut now = start;
         while paths.route(&virt, now).unwrap().1.is_some_and(|(_, t)| t) {
             now += TICK;
             paths.touch(key, now);
-            paths.tick(now, &mut out);
+            tick(&mut paths, now);
         }
         assert!(now - start >= TRUST);
         assert_eq!(paths.route(&virt, now), Some((key, Some((v4, false)))));
@@ -810,7 +817,7 @@ mod tests {
             "datagrams still go to an untrusted path"
         );
 
-        out.clear();
+        let mut out = Vec::new();
         while paths.route(&virt, now).unwrap().1.is_some() {
             now += TICK;
             paths.touch(key, now);
@@ -823,30 +830,20 @@ mod tests {
         );
         assert_eq!(paths.direct(&key), None);
 
-        out.clear();
-        paths.tick(now + TICK, &mut out);
+        let out = tick(&mut paths, now + TICK);
         assert_eq!(offers(&out), [true], "a dropped path punches again at once");
     }
 
     #[test]
     fn answered_probe_keeps_the_path() {
-        let mut paths = Paths::default();
-        let key = PublicKey([4; 32]);
-        let start = Instant::now();
-        let nonce = punching(&mut paths, key, start);
-        let v4 = addr("198.51.100.1:1000");
+        let (mut paths, key, start, v4, nonce) = punching();
         paths.on_ack(key, v4, nonce, start);
 
-        let mut out = Vec::new();
         let mut now = start;
         for _ in 0..200 {
             now += TICK;
-            out.clear();
-            paths.tick(now, &mut out);
-            if out
-                .iter()
-                .any(|a| matches!(a, Action::Probe { to, .. } if *to == v4))
-            {
+            let out = tick(&mut paths, now);
+            if probes(&out).contains(&v4) {
                 paths.on_ack(key, v4, nonce_for(&out, v4), now);
             }
             assert_eq!(
@@ -858,53 +855,34 @@ mod tests {
 
     #[test]
     fn probe_from_an_unknown_source_is_answered_and_probed_back() {
-        let mut paths = Paths::default();
-        let key = PublicKey([5; 32]);
-        let now = Instant::now();
-        let mut out = Vec::new();
-        allowed(&mut paths, key, now);
-        paths.on_candidates(key, PublicKey(random()), true, vec![], now, &mut out);
+        let (mut paths, key, now) = friend();
+        let out = candidates(&mut paths, key, true, vec![], now);
         assert_eq!(offers(&out), [false]);
 
-        out.clear();
         let reflexive = addr("198.51.100.7:4000");
-        paths.on_probe(key, reflexive, now + TICK, &mut out);
+        paths.on_probe(key, reflexive, now + TICK, &mut Vec::new());
         assert_eq!(
             paths.quic_from(reflexive, SHORT, now),
             Some(virtual_addr(&key))
         );
-        out.clear();
-        paths.tick(now + TICK * 2, &mut out);
-        assert_eq!(probes(&out), [reflexive]);
+        assert_eq!(probes(&tick(&mut paths, now + TICK * 2)), [reflexive]);
     }
 
     #[test]
     fn new_candidates_keep_the_addresses_probes_came_from() {
-        let mut paths = Paths::default();
-        let key = PublicKey([7; 32]);
-        let now = Instant::now();
-        punching(&mut paths, key, now);
+        let (mut paths, key, now, v4, _) = punching();
         let learned = addr("203.0.113.5:7000");
-        let mut out = Vec::new();
-        paths.on_probe(key, learned, now, &mut out);
-        paths.tick(now + TICK, &mut out);
+        paths.on_probe(key, learned, now, &mut Vec::new());
+        let out = tick(&mut paths, now + TICK);
         paths.on_ack(key, learned, nonce_for(&out, learned), now);
         assert_eq!(paths.direct(&key), Some(learned));
 
-        paths.on_candidates(
-            key,
-            PublicKey(random()),
-            true,
-            vec![addr("198.51.100.1:1000")],
-            now,
-            &mut out,
-        );
+        candidates(&mut paths, key, true, vec![v4], now);
         let later = now + KEEPALIVE;
-        out.clear();
-        paths.tick(later, &mut out);
+        let out = tick(&mut paths, later);
         assert_eq!(probes(&out), [learned], "keepalive");
         paths.on_ack(key, learned, nonce_for(&out, learned), later);
-        paths.tick(later + PATH_TIMEOUT, &mut out);
+        tick(&mut paths, later + PATH_TIMEOUT);
         assert_eq!(
             paths
                 .route(&virtual_addr(&key), later + PATH_TIMEOUT)
@@ -941,42 +919,33 @@ mod tests {
         let mut paths = Paths::default();
         let key = PublicKey([11; 32]);
         let now = Instant::now();
-        let mut out = Vec::new();
         paths.touch(key, now);
-        paths.tick(now, &mut out);
+        let out = tick(&mut paths, now);
         assert!(out.is_empty(), "{out:?}");
 
         paths.allow(key);
-        paths.tick(now + TICK, &mut out);
-        assert_eq!(offers(&out), [true]);
+        assert_eq!(offers(&tick(&mut paths, now + TICK)), [true]);
     }
 
     #[test]
     fn revoke_ends_traversal_and_the_direct_path() {
-        let mut paths = Paths::default();
-        let key = PublicKey([12; 32]);
-        let now = Instant::now();
-        let nonce = punching(&mut paths, key, now);
-        let v4 = addr("198.51.100.1:1000");
+        let (mut paths, key, now, v4, nonce) = punching();
         paths.on_ack(key, v4, nonce, now);
         assert_eq!(paths.direct(&key), Some(v4));
 
         let other = PublicKey([15; 32]);
-        let mut out = Vec::new();
         allowed(&mut paths, other, now);
-        paths.on_probe(other, v4, now, &mut out);
+        paths.on_probe(other, v4, now, &mut Vec::new());
         paths.revoke(&other);
         allowed(&mut paths, other, now);
-        out.clear();
-        paths.on_candidates(other, PublicKey(random()), false, Vec::new(), now, &mut out);
+        let out = candidates(&mut paths, other, false, vec![], now);
         assert!(openers(&out).is_empty(), "{out:?}");
 
         paths.revoke(&key);
         let virt = paths.touch(key, now);
         assert_eq!(paths.route(&virt, now), Some((key, None)));
         assert_eq!(paths.quic_from(v4, SHORT, now), None);
-        out.clear();
-        paths.tick(now + TICK, &mut out);
+        let mut out = tick(&mut paths, now + TICK);
         paths.on_probe(key, v4, now + TICK, &mut out);
         assert!(out.is_empty(), "{out:?}");
     }
@@ -1001,9 +970,7 @@ mod tests {
         assert!(paths.peers.contains_key(&virtual_addr(&friend)));
 
         paths.touch(preloaded, now);
-        let mut out = Vec::new();
-        paths.tick(now, &mut out);
-        assert_eq!(offers(&out), [true, true]);
+        assert_eq!(offers(&tick(&mut paths, now)), [true, true]);
     }
 
     #[test]
@@ -1016,52 +983,35 @@ mod tests {
         for key in &keys {
             allowed(&mut paths, *key, now);
         }
-        let mut out = Vec::new();
-        paths.tick(now, &mut out);
-        assert_eq!(offers(&out).len(), MAX_PUNCHES);
+        assert_eq!(offers(&tick(&mut paths, now)).len(), MAX_PUNCHES);
 
         let waiting = keys
             .iter()
             .find(|key| paths.peers[&virtual_addr(key)].punch.is_none())
             .copied()
             .unwrap();
-        out.clear();
-        paths.on_candidates(
-            waiting,
-            PublicKey(random()),
-            true,
-            vec![addr("198.51.100.9:9")],
-            now,
-            &mut out,
-        );
+        let named = addr("198.51.100.9:9");
+        let out = candidates(&mut paths, waiting, true, vec![named], now);
         assert_eq!(offers(&out), [false], "answered, not probed");
         assert!(probes(&out).is_empty());
 
-        out.clear();
-        paths.tick(now + PUNCH, &mut out);
-        assert_eq!(openers(&out), [addr("198.51.100.9:9")]);
-        paths.tick(now + PUNCH + OPENER_LEAD, &mut out);
-        assert!(probes(&out).contains(&addr("198.51.100.9:9")));
+        assert_eq!(openers(&tick(&mut paths, now + PUNCH)), [named]);
+        let out = tick(&mut paths, now + PUNCH + OPENER_LEAD);
+        assert!(probes(&out).contains(&named));
     }
 
     #[test]
     fn a_responder_opens_before_it_probes() {
-        let mut paths = Paths::default();
-        let key = PublicKey([15; 32]);
-        let now = Instant::now();
+        let (mut paths, key, now) = friend();
         let v4 = addr("198.51.100.1:1000");
-        allowed(&mut paths, key, now);
-        let mut out = Vec::new();
-        paths.on_candidates(key, PublicKey(random()), true, vec![v4], now, &mut out);
+        let out = candidates(&mut paths, key, true, vec![v4], now);
         assert_eq!(offers(&out), [false]);
         assert_eq!(openers(&out), [v4]);
         assert!(probes(&out).is_empty());
 
-        out.clear();
-        paths.tick(now + OPENER_LEAD - Duration::from_millis(1), &mut out);
+        let out = tick(&mut paths, now + OPENER_LEAD - Duration::from_millis(1));
         assert!(probes(&out).is_empty(), "{out:?}");
-        paths.tick(now + OPENER_LEAD, &mut out);
-        assert_eq!(probes(&out), [v4]);
+        assert_eq!(probes(&tick(&mut paths, now + OPENER_LEAD)), [v4]);
     }
 
     #[test]
@@ -1069,20 +1019,18 @@ mod tests {
         let mut paths = Paths::default();
         let (a, b) = (PublicKey([9; 32]), PublicKey([10; 32]));
         let now = Instant::now();
-        let mut out = Vec::new();
         let shared = addr("198.51.100.10:5000");
         allowed(&mut paths, a, now);
-        paths.on_probe(a, shared, now, &mut out);
+        paths.on_probe(a, shared, now, &mut Vec::new());
         paths.on_ack(a, shared, paths.peers[&virtual_addr(&a)].nonce(shared), now);
         allowed(&mut paths, b, now);
         let full = (1..=MAX_CANDIDATES as u16).map(|port| SocketAddr::new(shared.ip(), port));
-        paths.on_candidates(b, PublicKey(random()), false, full.collect(), now, &mut out);
-        paths.on_probe(b, shared, now, &mut out);
+        candidates(&mut paths, b, false, full.collect(), now);
+        paths.on_probe(b, shared, now, &mut Vec::new());
         assert_eq!(paths.quic_from(shared, SHORT, now), Some(virtual_addr(&a)));
         let peer = &paths.peers[&virtual_addr(&b)];
         let (nonce, mine) = (peer.nonce(shared), peer.mine);
-        out.clear();
-        paths.tick(now + TICK, &mut out);
+        let out = tick(&mut paths, now + TICK);
         let probe = Action::Probe {
             to: shared,
             nonce,
@@ -1099,26 +1047,19 @@ mod tests {
         );
         for port in 1..=MAX_CANDIDATES as u16 {
             let from = SocketAddr::new(addr("203.0.113.1:1").ip(), port);
-            paths.on_probe(a, from, now, &mut out);
+            paths.on_probe(a, from, now, &mut Vec::new());
         }
         assert_eq!(paths.quic_from(shared, SHORT, now), Some(virtual_addr(&b)));
     }
 
     #[test]
     fn each_punch_sends_a_new_probe_key() {
-        let mut paths = Paths::default();
-        let key = PublicKey([16; 32]);
-        let now = Instant::now();
-        allowed(&mut paths, key, now);
-        let mut out = Vec::new();
-        paths.tick(now, &mut out);
-        let first = announced(&out);
+        let (mut paths, key, now) = friend();
+        let first = announced(&tick(&mut paths, now));
 
         let later = now + INITIATE_GAP;
         paths.touch(key, later);
-        out.clear();
-        paths.tick(later, &mut out);
-        assert_ne!(announced(&out), first);
+        assert_ne!(announced(&tick(&mut paths, later)), first);
     }
 
     #[test]
@@ -1142,10 +1083,7 @@ mod tests {
 
     #[test]
     fn candidates_on_this_host_or_its_link_are_ignored() {
-        let mut paths = Paths::default();
-        let key = PublicKey([18; 32]);
-        let now = Instant::now();
-        allowed(&mut paths, key, now);
+        let (mut paths, key, now) = friend();
         let public = addr("198.51.100.1:1000");
         let named = vec![
             addr("127.0.0.1:53"),
@@ -1155,16 +1093,14 @@ mod tests {
             addr("255.255.255.255:9"),
             public,
         ];
-        let mut out = Vec::new();
-        paths.on_candidates(key, PublicKey(random()), false, named, now, &mut out);
+        let out = candidates(&mut paths, key, false, named, now);
         assert_eq!(openers(&out), [public]);
 
         let mut paths = Paths::default();
-        paths.set_local([addr("127.0.0.1:4000")], now, &mut out);
+        paths.set_local([addr("127.0.0.1:4000")], now, &mut Vec::new());
         allowed(&mut paths, key, now);
-        out.clear();
         let beside = addr("127.0.0.1:5000");
-        paths.on_candidates(key, PublicKey(random()), false, vec![beside], now, &mut out);
+        let out = candidates(&mut paths, key, false, vec![beside], now);
         assert_eq!(openers(&out), [beside], "the relay runs on this host");
     }
 
@@ -1172,9 +1108,8 @@ mod tests {
     fn private_candidates_count_only_behind_our_public_address() {
         let mut paths = Paths::default();
         let now = Instant::now();
-        let mut out = Vec::new();
         let ours = [addr("192.168.1.5:4000"), addr("203.0.113.50:4000")];
-        paths.set_local(ours, now, &mut out);
+        paths.set_local(ours, now, &mut Vec::new());
         let (elsewhere, beside) = (PublicKey([19; 32]), PublicKey([20; 32]));
         let private = [
             addr("10.0.0.7:1000"),
@@ -1187,16 +1122,8 @@ mod tests {
             (beside, addr("203.0.113.50:2000")),
         ] {
             allowed(&mut paths, key, now);
-            out.clear();
             let named = [&private[..], &[public]].concat();
-            paths.on_candidates(
-                key,
-                PublicKey(random()),
-                false,
-                named.clone(),
-                now,
-                &mut out,
-            );
+            let out = candidates(&mut paths, key, false, named.clone(), now);
             let opened: HashSet<SocketAddr> = openers(&out).into_iter().collect();
             let expected = if key == beside { named } else { vec![public] };
             assert_eq!(opened, expected.into_iter().collect());
@@ -1205,10 +1132,7 @@ mod tests {
 
     #[test]
     fn a_punch_opens_each_address_once_and_at_most_max_candidates() {
-        let mut paths = Paths::default();
-        let key = PublicKey([21; 32]);
-        let now = Instant::now();
-        allowed(&mut paths, key, now);
+        let (mut paths, key, now) = friend();
         let batch = |n: u8| -> Vec<SocketAddr> {
             (1..=MAX_CANDIDATES as u16)
                 .map(|port| SocketAddr::from(([198, 51, 100, n], port)))
@@ -1223,24 +1147,18 @@ mod tests {
         }
         assert_eq!(openers(&out), batch(1));
 
-        out.clear();
-        paths.tick(now + OPENER_LEAD, &mut out);
-        assert_eq!(probes(&out), batch(1));
+        assert_eq!(probes(&tick(&mut paths, now + OPENER_LEAD)), batch(1));
     }
 
     #[test]
     fn idle_peers_are_forgotten_with_their_addresses() {
-        let mut paths = Paths::default();
-        let key = PublicKey([6; 32]);
-        let now = Instant::now();
-        let mut out = Vec::new();
-        allowed(&mut paths, key, now);
-        paths.on_candidates(key, PublicKey(random()), false, vec![], now, &mut out);
+        let (mut paths, key, now) = friend();
+        candidates(&mut paths, key, false, vec![], now);
         let from = addr("198.51.100.8:4000");
-        paths.on_probe(key, from, now, &mut out);
+        paths.on_probe(key, from, now, &mut Vec::new());
         assert_eq!(paths.quic_from(from, SHORT, now), Some(virtual_addr(&key)));
 
-        paths.tick(now + PEER_IDLE, &mut out);
+        tick(&mut paths, now + PEER_IDLE);
         assert!(!paths.peers.contains_key(&virtual_addr(&key)));
         assert_eq!(paths.quic_from(from, SHORT, now + PEER_IDLE), None);
         assert!(
