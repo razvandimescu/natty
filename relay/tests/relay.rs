@@ -773,13 +773,46 @@ async fn tunnel_ends_an_open_stream_when_its_grant_goes() {
     tx.send_replace(granted(&[]));
     let rest = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(1024))
         .await
-        .expect("the stream outlived its grant")
-        .unwrap();
-    assert!(rest.is_empty());
+        .expect("the stream outlived its grant");
+    assert!(
+        matches!(
+            rest,
+            Err(natty::quinn::ReadToEndError::Read(natty::quinn::ReadError::Reset(code)))
+                if code == natty::quinn::VarInt::from_u32(1)
+        ),
+        "{rest:?}"
+    );
     assert!(matches!(
         tunnel::open(&conn, "echo").await,
         Err(OpenError::Refused(Status::Denied))
     ));
+}
+
+#[tokio::test]
+async fn tunnel_resets_the_upstream_connection_of_a_cut_transfer() {
+    let h = start(0, 16).await;
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstreams = HashMap::from([(
+        "svc".to_string(),
+        upstream.local_addr().unwrap().to_string(),
+    )]);
+    let (tx, dialer, conn) = tunnel_pair(&h, |_| Policy::default()).await;
+    tx.send_replace(Policy {
+        grants: grants(dialer.public_key(), &["svc"]),
+        upstreams,
+    });
+    let (mut send, _recv) = tunnel::open(&conn, "svc").await.unwrap();
+    let (mut service, _) = upstream.accept().await.unwrap();
+    send.write_all(b"half").await.unwrap();
+    let mut half = [0; 4];
+    service.read_exact(&mut half).await.unwrap();
+
+    conn.close(0u32.into(), b"cut");
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(10), service.read_to_end(&mut rest))
+        .await
+        .expect("the upstream connection stayed open");
+    assert_eq!(end.unwrap_err().kind(), std::io::ErrorKind::ConnectionReset);
 }
 
 #[tokio::test]
