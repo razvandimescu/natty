@@ -51,7 +51,8 @@ pub struct Relay {
 struct State {
     acceptor: TlsAcceptor,
     cap: u32,
-    reserved: u32,
+    reserved: f64,
+    reservations: Mutex<Vec<TokenBucket>>,
     shared: Mutex<TokenBucket>,
     max_conns_per_ip: usize,
     max_conns: usize,
@@ -84,22 +85,24 @@ fn bump(counter: &AtomicU64, n: u64) {
     counter.fetch_add(n, Ordering::Relaxed);
 }
 
+fn reserved_and_shared(total_cap: u32, max_conns: usize) -> (f64, f64) {
+    let half = f64::from(total_cap) / 2.0;
+    (half / max_conns.max(1) as f64, half)
+}
+
 impl Relay {
     pub fn new(config: Config) -> Self {
         let epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as u64);
-        let sessions = u32::try_from(config.max_conns.max(1)).unwrap_or(u32::MAX);
-        let reserved = match config.total_cap {
-            0 => 0,
-            total => (total / 2 / sessions).max(1),
-        };
+        let (reserved, shared) = reserved_and_shared(config.total_cap, config.max_conns);
         Self {
             state: Arc::new(State {
                 acceptor: TlsAcceptor::from(config.tls),
                 cap: config.cap,
                 reserved,
-                shared: Mutex::new(TokenBucket::new(config.total_cap.div_ceil(2))),
+                reservations: Mutex::default(),
+                shared: Mutex::new(TokenBucket::new(shared)),
                 max_conns_per_ip: config.max_conns_per_ip,
                 max_conns: config.max_conns,
                 stun_port: config.stun_port,
@@ -278,7 +281,8 @@ async fn run_session(
     bump(&state.stats.sessions_total, 1);
 
     let mut bucket = TokenBucket::new(state.cap);
-    let mut reserved = TokenBucket::new(state.reserved);
+    let spare = state.reservations.lock().unwrap().pop();
+    let mut reserved = spare.unwrap_or_else(|| TokenBucket::new(state.reserved));
     let (mut window, mut pongs) = (Instant::now(), 0);
     let reason = loop {
         tokio::select! {
@@ -305,6 +309,7 @@ async fn run_session(
             },
         }
     };
+    state.reservations.lock().unwrap().push(reserved);
 
     {
         let mut peers = state.peers.lock().unwrap();
@@ -389,6 +394,12 @@ impl State {
 mod tests {
     use super::*;
     use tokio_rustls::rustls::server::ResolvesServerCertUsingSni;
+
+    #[test]
+    fn reserved_shares_and_the_shared_half_add_up_to_the_total_cap() {
+        let (reserved, shared) = reserved_and_shared(1000, 1000);
+        assert_eq!(reserved * 1000.0 + shared, 1000.0);
+    }
 
     fn relay() -> Relay {
         let tls = ServerConfig::builder_with_provider(natty::crypto_provider())

@@ -12,8 +12,8 @@ pub struct TokenBucket {
 }
 
 impl TokenBucket {
-    pub fn new(bytes_per_sec: u32) -> Self {
-        let rate = f64::from(bytes_per_sec);
+    pub fn new(bytes_per_sec: impl Into<f64>) -> Self {
+        let rate = bytes_per_sec.into();
         let burst = rate.max(MAX_PAYLOAD as f64);
         Self {
             rate,
